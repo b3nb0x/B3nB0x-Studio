@@ -201,6 +201,23 @@ async fn main() {
         );
     }
 
+    // Nutzer-Verwaltung auf Basis der PC-Benutzer (SQLite). Kandidaten aus
+    // /etc/passwd werden als inaktive Eintraege geseedet; der Admin aktiviert
+    // sie in der Web-GUI, setzt die Rolle und erhaelt den API-Key (einmalig).
+    let users = match b3nbox_core::users::UserStore::open("data/b3nbox-users.db") {
+        Ok(store) => {
+            match store.seed_pc_users() {
+                Ok(n) if n > 0 => tracing::info!("{} PC-Benutzer als Kandidaten eingetragen", n),
+                _ => {}
+            }
+            Some(Arc::new(store))
+        }
+        Err(e) => {
+            tracing::warn!("Nutzer-Verwaltung deaktiviert ({e})");
+            None
+        }
+    };
+
     let app_state = AppState::new(
         router,
         state::Components {
@@ -213,6 +230,7 @@ async fn main() {
             guard,
             auth,
             rate_limiter,
+            users,
         },
     );
 

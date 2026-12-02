@@ -47,6 +47,8 @@ pub fn routes() -> AxumRouter<AppState> {
         .route("/v1/auth/logout", post(auth_logout))
         .route("/v1/auth/me", get(auth_me))
         .route("/v1/rate-limit", get(get_rate_limit).post(update_rate_limit))
+        .route("/v1/users", get(list_users).post(activate_user))
+        .route("/v1/users/{name}", axum::routing::delete(deactivate_user))
 }
 
 async fn health() -> Json<serde_json::Value> {
@@ -546,6 +548,7 @@ const ADMIN_WRITE_PATHS: &[&str] = &[
     "/v1/mcp",
     "/v1/routing",
     "/v1/pipeline",
+    "/v1/users",
 ];
 
 pub async fn auth_middleware(
@@ -576,12 +579,26 @@ pub async fn auth_middleware(
         return (StatusCode::UNAUTHORIZED, "Missing Authorization: Bearer <token>").into_response();
     };
 
-    let Some(info) = state.auth.verify(&token) else {
+    let info = state
+        .auth
+        .verify(&token)
+        .or_else(|| {
+            // Nutzer-Verwaltung: Bearer-Token gegen aktive PC-/lokale Nutzer
+            // pruefen (SHA-512-Hash in data/b3nbox-users.db).
+            state
+                .users
+                .as_ref()
+                .and_then(|users| users.verify_key(&token))
+                .map(|(name, role)| b3nbox_core::auth::AuthInfo { name, role })
+        });
+    let Some(info) = info else {
         return (StatusCode::UNAUTHORIZED, "Ungueltiger Token oder Key").into_response();
     };
 
     let is_write = method != axum::http::Method::GET;
-    if is_write && ADMIN_WRITE_PATHS.iter().any(|p| path.starts_with(p)) && !info.is_admin() {
+    // Nutzerliste ist auch lesend nur fuer Admins
+    let admin_read = path.starts_with("/v1/users");
+    if (is_write || admin_read) && ADMIN_WRITE_PATHS.iter().any(|p| path.starts_with(p)) && !info.is_admin() {
         return (
             StatusCode::FORBIDDEN,
             "Admin-Rolle erforderlich fuer diese Aktion",
@@ -653,7 +670,11 @@ async fn auth_login(State(state): State<AppState>, Json(body): Json<LoginBody>) 
             Json(json!({ "error": format!("Zu viele Login-Versuche, warte {retry}s") })),
         );
     }
-    match state.auth.login(&body.key) {
+    let token = state.auth.login(&body.key).or_else(|| {
+        let (name, role) = state.users.as_ref()?.verify_key(&body.key)?;
+        Some(state.auth.create_session(b3nbox_core::auth::AuthInfo { name, role }))
+    });
+    match token {
         Some(token) => {
             let info = state
                 .auth
@@ -1057,5 +1078,62 @@ async fn run_task(State(state): State<AppState>, Path(id): Path<String>) -> Json
                 Err(e) => Json(json!({ "status": "failed", "error": e.to_string() })),
             }
         }
+    }
+}
+
+// --- Nutzer-Verwaltung (PC-Benutzer, admin-verwaltet via Web-GUI) ---
+
+async fn list_users(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let Some(users) = &state.users else {
+        return Json(json!({ "error": "Nutzer-Verwaltung nicht aktiviert" }));
+    };
+    Json(json!({ "users": users.list() }))
+}
+
+#[derive(Deserialize)]
+struct UserBody {
+    name: String,
+    #[serde(default = "default_user_role")]
+    role: String,
+}
+
+fn default_user_role() -> String {
+    "user".into()
+}
+
+async fn activate_user(State(state): State<AppState>, Json(body): Json<UserBody>) -> Json<serde_json::Value> {
+    let Some(users) = &state.users else {
+        return Json(json!({ "error": "Nutzer-Verwaltung nicht aktiviert" }));
+    };
+    if !body
+        .name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+    {
+        return Json(json!({ "error": "Name darf nur Buchstaben, Ziffern, '-', '_' und '.' enthalten" }));
+    }
+    if body.role != "admin" && body.role != "user" {
+        return Json(json!({ "error": "Rolle muss 'admin' oder 'user' sein" }));
+    }
+    if state.auth.has_key_name(&body.name) {
+        return Json(json!({ "error": format!("Name '{}' ist schon als Config-Key vergeben", body.name) }));
+    }
+    match users.activate(&body.name, &body.role) {
+        Ok(key) => Json(json!({ "status": "ok", "name": body.name, "role": body.role, "key": key, "note": "Key NUR JETZT sichtbar - sicher speichern!" })),
+        Err(e) => Json(json!({ "error": e })),
+    }
+}
+
+async fn deactivate_user(State(state): State<AppState>, Path(name): Path<String>) -> Json<serde_json::Value> {
+    let Some(users) = &state.users else {
+        return Json(json!({ "error": "Nutzer-Verwaltung nicht aktiviert" }));
+    };
+    match users.deactivate(&name) {
+        Ok(true) => {
+            state.auth.revoke_sessions(&name);
+            Json(json!({ "status": "ok", "deactivated": name }))
+        }
+        Ok(false) => Json(json!({ "error": format!("Nutzer '{name}' nicht gefunden") })),
+        Err(e) => Json(json!({ "error": e })),
     }
 }

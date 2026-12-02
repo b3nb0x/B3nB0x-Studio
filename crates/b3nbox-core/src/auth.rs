@@ -166,7 +166,12 @@ impl Auth {
     /// Prueft einen API-Key und legt eine Session an. Gibt den
     /// Session-Token zurueck.
     pub fn login(&self, api_key: &str) -> Option<String> {
-        let info = self.verify_key(api_key)?;
+        self.verify_key(api_key).map(|info| self.create_session(info))
+    }
+
+    /// Legt eine Session fuer bereits gepruefte Identitaet an (z. B. Nutzer
+    /// aus der Nutzer-Verwaltung).
+    pub fn create_session(&self, info: AuthInfo) -> String {
         let token = format!("bxsess-{}", uuid::Uuid::new_v4().simple());
         let mut sessions = self.sessions.write().unwrap();
         sessions.retain(|_, s| s.expires_at > Instant::now());
@@ -177,7 +182,17 @@ impl Auth {
                 expires_at: Instant::now() + self.session_ttl,
             },
         );
-        Some(token)
+        token
+    }
+
+    /// Beendet alle Sessions eines Nutzers (nach Deaktivierung).
+    pub fn revoke_sessions(&self, name: &str) {
+        self.sessions.write().unwrap().retain(|_, s| s.info.name != name);
+    }
+
+    /// true, wenn der Name schon einem Key aus der Config gehoert.
+    pub fn has_key_name(&self, name: &str) -> bool {
+        self.keys.iter().any(|(_, info)| info.name == name)
     }
 
     /// Prueft einen Bearer-Token (API-Key direkt oder Session-Token).
@@ -296,6 +311,17 @@ mod tests {
         let token = auth.login(&key).unwrap();
         assert!(auth.verify(&token).is_some());
         assert!(auth.logout(&token));
+        assert!(auth.verify(&token).is_none());
+    }
+
+    #[test]
+    fn external_session_revoked_by_name() {
+        let auth = Auth::new(&config_with_key("admin")).unwrap();
+        assert!(auth.has_key_name("test"));
+        assert!(!auth.has_key_name("anna"));
+        let token = auth.create_session(AuthInfo { name: "anna".into(), role: "user".into() });
+        assert_eq!(auth.verify(&token).unwrap().name, "anna");
+        auth.revoke_sessions("anna");
         assert!(auth.verify(&token).is_none());
     }
 

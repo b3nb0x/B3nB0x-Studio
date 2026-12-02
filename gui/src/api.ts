@@ -102,4 +102,9 @@ export const api = {
     req("/v1/auth/login", { method: "POST", body: JSON.stringify({ key }) }),
   logout: () => req("/v1/auth/logout", { method: "POST", body: "{}" }),
   me: () => req("/v1/auth/me"),
+  users: () => req("/v1/users"),
+  activateUser: (name: string, role: string) =>
+    req("/v1/users", { method: "POST", body: JSON.stringify({ name, role }) }),
+  deactivateUser: (name: string) =>
+    req(`/v1/users/${encodeURIComponent(name)}`, { method: "DELETE" }),
 };

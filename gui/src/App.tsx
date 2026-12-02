@@ -13,6 +13,7 @@ import Audit from "./pages/Audit";
 import Guard from "./pages/Guard";
 import Login from "./pages/Login";
 import RateLimit from "./pages/RateLimit";
+import Users from "./pages/Users";
 
 type Page =
   | "dashboard"
@@ -28,7 +29,8 @@ type Page =
   | "audit"
   | "guard"
   | "login"
-  | "ratelimit";
+  | "ratelimit"
+  | "users";
 
 const nav: { key: Page; label: string; hint: string }[] = [
   { key: "dashboard", label: "Dashboard", hint: "Übersicht: Backends, Modelle, Status" },
@@ -45,6 +47,7 @@ const nav: { key: Page; label: string; hint: string }[] = [
   { key: "guard", label: "Guard", hint: "Injection-Schutz-Protokoll" },
   { key: "login", label: "Login", hint: "Mit API-Key anmelden" },
   { key: "ratelimit", label: "Rate-Limit", hint: "Limits ansehen und anpassen (Admin)" },
+  { key: "users", label: "Nutzer", hint: "PC-Benutzer aktivieren, Rollen setzen, API-Key erzeugen (Admin)" },
 ];
 
 const HINTS: Partial<Record<Page, string>> = {
@@ -95,6 +98,7 @@ export default function App() {
         {page === "guard" && <Guard />}
         {page === "login" && <Login />}
         {page === "ratelimit" && <RateLimit />}
+        {page === "users" && <Users />}
       </main>
       <aside className="hint-panel">
         <h3>Kurzhilfe</h3>
