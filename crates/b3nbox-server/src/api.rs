@@ -301,11 +301,32 @@ async fn recent_audit(
     }
 }
 
-async fn list_sessions(State(state): State<AppState>) -> Json<serde_json::Value> {
+/// Vom auth_middleware gesetzte Identitaet; fehlt, wenn Auth aus ist.
+type Caller = Option<axum::Extension<b3nbox_core::auth::AuthInfo>>;
+
+/// `None` = alle Sessions (Admin oder Auth aus), `Some(name)` = nur eigene.
+fn session_owner_filter(caller: &Caller) -> Option<String> {
+    match caller {
+        Some(axum::Extension(info)) if !info.is_admin() => Some(info.name.clone()),
+        _ => None,
+    }
+}
+
+fn may_access_session(sessions: &b3nbox_core::sessions::SessionStore, id: &str, caller: &Caller) -> bool {
+    match session_owner_filter(caller) {
+        None => true,
+        Some(me) => sessions.owner_of(id).as_deref() == Some(me.as_str()),
+    }
+}
+
+// Fremde Sessions melden "nicht gefunden", damit ihre Existenz nicht durchsickert.
+const SESSION_NOT_FOUND: &str = "Session nicht gefunden";
+
+async fn list_sessions(State(state): State<AppState>, caller: Caller) -> Json<serde_json::Value> {
     let Some(sessions) = &state.sessions else {
         return Json(json!({ "error": "Session-Store nicht aktiviert" }));
     };
-    match sessions.list_sessions() {
+    match sessions.list_sessions(session_owner_filter(&caller).as_deref()) {
         Ok(list) => Json(json!({ "sessions": list })),
         Err(e) => Json(json!({ "error": e })),
     }
@@ -316,30 +337,41 @@ struct CreateSessionBody {
     name: String,
 }
 
-async fn create_session(State(state): State<AppState>, Json(body): Json<CreateSessionBody>) -> Json<serde_json::Value> {
+async fn create_session(
+    State(state): State<AppState>,
+    caller: Caller,
+    Json(body): Json<CreateSessionBody>,
+) -> Json<serde_json::Value> {
     let Some(sessions) = &state.sessions else {
         return Json(json!({ "error": "Session-Store nicht aktiviert" }));
     };
-    match sessions.create_session(&body.name) {
+    let owner = caller.map(|axum::Extension(i)| i.name).unwrap_or_default();
+    match sessions.create_session(&body.name, &owner) {
         Ok(session) => Json(serde_json::to_value(session).unwrap()),
         Err(e) => Json(json!({ "error": e })),
     }
 }
 
-async fn get_session(State(state): State<AppState>, Path(id): Path<String>) -> Json<serde_json::Value> {
+async fn get_session(State(state): State<AppState>, caller: Caller, Path(id): Path<String>) -> Json<serde_json::Value> {
     let Some(sessions) = &state.sessions else {
         return Json(json!({ "error": "Session-Store nicht aktiviert" }));
     };
+    if !may_access_session(sessions, &id, &caller) {
+        return Json(json!({ "error": SESSION_NOT_FOUND }));
+    }
     match sessions.history(&id) {
         Ok(history) => Json(json!({ "id": id, "messages": history })),
         Err(e) => Json(json!({ "error": e })),
     }
 }
 
-async fn delete_session(State(state): State<AppState>, Path(id): Path<String>) -> Json<serde_json::Value> {
+async fn delete_session(State(state): State<AppState>, caller: Caller, Path(id): Path<String>) -> Json<serde_json::Value> {
     let Some(sessions) = &state.sessions else {
         return Json(json!({ "error": "Session-Store nicht aktiviert" }));
     };
+    if !may_access_session(sessions, &id, &caller) {
+        return Json(json!({ "status": "not-found" }));
+    }
     match sessions.delete_session(&id) {
         Ok(deleted) => Json(json!({ "status": if deleted { "deleted" } else { "not-found" } })),
         Err(e) => Json(json!({ "error": e })),
@@ -359,12 +391,16 @@ struct SessionChatBody {
 
 async fn session_chat(
     State(state): State<AppState>,
+    caller: Caller,
     Path(id): Path<String>,
     Json(body): Json<SessionChatBody>,
 ) -> Json<serde_json::Value> {
     let Some(sessions) = &state.sessions else {
         return Json(json!({ "error": "Session-Store nicht aktiviert" }));
     };
+    if !may_access_session(sessions, &id, &caller) {
+        return Json(json!({ "error": SESSION_NOT_FOUND }));
+    }
     let check = state.permissions.check("chat", body.route.as_deref());
     if !check.allowed {
         return Json(json!({ "error": "Verweigert durch Permission-System", "check": check }));
@@ -706,17 +742,10 @@ async fn auth_logout(
     }
 }
 
-async fn auth_me(
-    State(state): State<AppState>,
-    headers: axum::http::header::HeaderMap,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-    let token = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-    match state.auth.verify(token) {
-        Some(info) => Ok(Json(serde_json::to_value(info).unwrap())),
+// Identitaet kommt aus auth_middleware: deckt Config-Keys, Sessions und Nutzer-Keys ab.
+async fn auth_me(caller: Caller) -> Result<Json<serde_json::Value>, StatusCode> {
+    match caller {
+        Some(axum::Extension(info)) => Ok(Json(serde_json::to_value(info).unwrap())),
         None => Err(StatusCode::UNAUTHORIZED),
     }
 }
@@ -1135,5 +1164,136 @@ async fn deactivate_user(State(state): State<AppState>, Path(name): Path<String>
         }
         Ok(false) => Json(json!({ "error": format!("Nutzer '{name}' nicht gefunden") })),
         Err(e) => Json(json!({ "error": e })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! HTTP-Tests der Auth-Middleware: Rollen, Nutzer-Keys, Session-Isolation.
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use b3nbox_core::auth::{hash_key_salted, ApiKeyEntry, AuthConfig};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    const ADMIN_KEY: &str = "bxk-admin-test";
+
+    fn app() -> (axum::Router, AppState) {
+        let auth = b3nbox_core::auth::Auth::new(&AuthConfig {
+            enabled: true,
+            session_ttl_secs: 3600,
+            keys: vec![ApiKeyEntry {
+                name: "admin".into(),
+                role: "admin".into(),
+                key_hash: hash_key_salted(ADMIN_KEY),
+            }],
+        })
+        .unwrap();
+        let router = Arc::new(b3nbox_core::router::Router::new(HashMap::new(), HashMap::new()));
+        let state = AppState::new(
+            router,
+            crate::state::Components {
+                memory: None,
+                permissions: Arc::new(b3nbox_core::permissions::Permissions::new(&Default::default())),
+                mcp: Arc::new(b3nbox_core::mcp::McpRegistry::new()),
+                scripts: Arc::new(b3nbox_core::scripts::ScriptRunner::new(vec![], true)),
+                sessions: Some(Arc::new(b3nbox_core::sessions::SessionStore::open(":memory:").unwrap())),
+                audit: None,
+                guard: Arc::new(b3nbox_core::guard::Guard::new(Default::default())),
+                auth: Arc::new(auth),
+                rate_limiter: Arc::new(b3nbox_core::ratelimit::RateLimiter::new(Default::default())),
+                users: Some(Arc::new(b3nbox_core::users::UserStore::open(":memory:").unwrap())),
+            },
+        );
+        let app = routes()
+            .layer(axum::middleware::from_fn_with_state(state.clone(), auth_middleware))
+            .with_state(state.clone());
+        (app, state)
+    }
+
+    async fn call(app: &axum::Router, method: &str, path: &str, token: Option<&str>, body: Option<serde_json::Value>) -> (StatusCode, serde_json::Value) {
+        let mut req = Request::builder().method(method).uri(path);
+        if let Some(t) = token {
+            req = req.header("Authorization", format!("Bearer {t}"));
+        }
+        let req = match body {
+            Some(b) => req.header("Content-Type", "application/json").body(Body::from(b.to_string())),
+            None => req.body(Body::empty()),
+        }
+        .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+    }
+
+    #[tokio::test]
+    async fn missing_or_wrong_token_is_rejected() {
+        let (app, _) = app();
+        assert_eq!(call(&app, "GET", "/v1/models", None, None).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(call(&app, "GET", "/v1/models", Some("bxk-falsch"), None).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(call(&app, "GET", "/health", None, None).await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn user_role_cannot_use_admin_paths() {
+        let (app, state) = app();
+        let anna = state.users.as_ref().unwrap().activate("anna", "user").unwrap();
+        assert_eq!(call(&app, "GET", "/v1/users", Some(&anna), None).await.0, StatusCode::FORBIDDEN);
+        let body = json!({ "name": "x", "role": "admin" });
+        assert_eq!(call(&app, "POST", "/v1/users", Some(&anna), Some(body)).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(&app, "POST", "/v1/scripts/x/run", Some(&anna), Some(json!({}))).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(&app, "GET", "/v1/users", Some(ADMIN_KEY), None).await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn user_key_login_me_and_deactivate_revokes() {
+        let (app, _) = app();
+        let (_, r) = call(&app, "POST", "/v1/users", Some(ADMIN_KEY), Some(json!({ "name": "anna", "role": "user" }))).await;
+        let key = r["key"].as_str().unwrap().to_string();
+
+        // Login-Seite akzeptiert Nutzer-Key; /me kennt Session und Key direkt
+        let (status, r) = call(&app, "POST", "/v1/auth/login", None, Some(json!({ "key": key }))).await;
+        assert_eq!(status, StatusCode::OK);
+        let session = r["token"].as_str().unwrap().to_string();
+        assert_eq!(call(&app, "GET", "/v1/auth/me", Some(&session), None).await.1["name"], "anna");
+        assert_eq!(call(&app, "GET", "/v1/auth/me", Some(&key), None).await.1["name"], "anna");
+
+        // Deaktivieren sperrt Key und laufende Session sofort
+        call(&app, "DELETE", "/v1/users/anna", Some(ADMIN_KEY), None).await;
+        assert_eq!(call(&app, "GET", "/v1/auth/me", Some(&session), None).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(call(&app, "GET", "/v1/auth/me", Some(&key), None).await.0, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn config_key_name_cannot_be_activated() {
+        let (app, _) = app();
+        let (_, r) = call(&app, "POST", "/v1/users", Some(ADMIN_KEY), Some(json!({ "name": "admin", "role": "user" }))).await;
+        assert!(r["error"].as_str().unwrap().contains("Config-Key"));
+    }
+
+    #[tokio::test]
+    async fn sessions_are_private_per_user() {
+        let (app, state) = app();
+        let users = state.users.as_ref().unwrap();
+        let anna = users.activate("anna", "user").unwrap();
+        let bob = users.activate("bob", "user").unwrap();
+
+        let (_, s) = call(&app, "POST", "/v1/sessions", Some(&anna), Some(json!({ "name": "Annas Chat" }))).await;
+        let id = s["id"].as_str().unwrap().to_string();
+        let path = format!("/v1/sessions/{id}");
+
+        // Bob sieht und loescht Annas Session nicht
+        assert_eq!(call(&app, "GET", "/v1/sessions", Some(&bob), None).await.1["sessions"], json!([]));
+        assert_eq!(call(&app, "GET", &path, Some(&bob), None).await.1["error"], SESSION_NOT_FOUND);
+        let chat = json!({ "message": "hallo" });
+        assert_eq!(call(&app, "POST", &format!("{path}/chat"), Some(&bob), Some(chat)).await.1["error"], SESSION_NOT_FOUND);
+        assert_eq!(call(&app, "DELETE", &path, Some(&bob), None).await.1["status"], "not-found");
+
+        // Anna und Admin sehen sie
+        assert_eq!(call(&app, "GET", "/v1/sessions", Some(&anna), None).await.1["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(call(&app, "GET", "/v1/sessions", Some(ADMIN_KEY), None).await.1["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(call(&app, "GET", &path, Some(ADMIN_KEY), None).await.1["id"], id.as_str());
     }
 }
