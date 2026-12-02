@@ -743,7 +743,11 @@ async fn auth_logout(
 }
 
 // Identitaet kommt aus auth_middleware: deckt Config-Keys, Sessions und Nutzer-Keys ab.
-async fn auth_me(caller: Caller) -> Result<Json<serde_json::Value>, StatusCode> {
+async fn auth_me(State(state): State<AppState>, caller: Caller) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !state.auth_enabled() {
+        // Ohne Auth ist jeder lokal Admin; GUI braucht dann keinen Login.
+        return Ok(Json(json!({ "name": "lokal", "role": "admin", "auth_enabled": false })));
+    }
     match caller {
         Some(axum::Extension(info)) => Ok(Json(serde_json::to_value(info).unwrap())),
         None => Err(StatusCode::UNAUTHORIZED),

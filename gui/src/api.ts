@@ -21,6 +21,11 @@ async function req(path: string, init?: RequestInit): Promise<any> {
     ...init,
     signal: AbortSignal.timeout(30000),
   });
+  if (resp.status === 401 && token) {
+    // Session abgelaufen oder Server neu gestartet: zurueck zum Login
+    clearToken();
+    window.dispatchEvent(new Event("b3nbox-logout"));
+  }
   if (!resp.ok) throw new Error(`API-Fehler ${resp.status}: ${await resp.text()}`);
   const data = await resp.json();
   // Server liefert manche Fehler als 200 mit {"error": ...}

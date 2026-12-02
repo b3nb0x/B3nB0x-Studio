@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { api, clearToken } from "./api";
 import Dashboard from "./pages/Dashboard";
 import Routing from "./pages/Routing";
 import Pipeline from "./pages/Pipeline";
@@ -28,7 +29,6 @@ type Page =
   | "sessions"
   | "audit"
   | "guard"
-  | "login"
   | "ratelimit"
   | "users";
 
@@ -45,7 +45,6 @@ const nav: { key: Page; label: string; hint: string }[] = [
   { key: "sessions", label: "Sessions", hint: "Gespräche mit Verlauf" },
   { key: "audit", label: "Audit", hint: "Protokoll aller LLM-Interaktionen" },
   { key: "guard", label: "Guard", hint: "Injection-Schutz-Protokoll" },
-  { key: "login", label: "Login", hint: "Mit API-Key anmelden" },
   { key: "ratelimit", label: "Rate-Limit", hint: "Limits ansehen und anpassen (Admin)" },
   { key: "users", label: "Nutzer", hint: "PC-Benutzer aktivieren, Rollen setzen, API-Key erzeugen (Admin)" },
 ];
@@ -56,12 +55,41 @@ const HINTS: Partial<Record<Page, string>> = {
   pipeline: "Vier Phasen, vier Modelle: Analyse, Plan, Implementieren, Kontrolle — jede Phase live umschaltbar.",
   mcp: "Server aus der Grundauswahl per Klick hinzufügen — keine TOML-Datei nötig.",
   sessions: "Gespräche bleiben mit Verlauf gespeichert. Token nach dem Login wird lokal gespeichert.",
-  login: "Dein API-Key erzeugt eine Session. Der Key selbst wird nie gespeichert — nur ein Hash.",
   ratelimit: "Admin darf Limits zur Laufzeit ändern; LLM-Endpunkte haben ein eigenes, niedrigeres Limit.",
 };
 
+type Me = { name: string; role: string; auth_enabled?: boolean };
+const ADMIN_ONLY: Page[] = ["users"];
+
 export default function App() {
   const [page, setPage] = useState<Page>("dashboard");
+  // undefined = wird noch geprueft, null = nicht angemeldet
+  const [me, setMe] = useState<Me | null | undefined>(undefined);
+
+  useEffect(() => {
+    api.me().then(setMe).catch(() => setMe(null));
+    const onLogout = () => setMe(null);
+    window.addEventListener("b3nbox-logout", onLogout);
+    return () => window.removeEventListener("b3nbox-logout", onLogout);
+  }, []);
+
+  const logout = async () => {
+    await api.logout().catch(() => {});
+    clearToken();
+    setMe(null);
+  };
+
+  if (me === undefined) return null;
+  if (me === null) {
+    return (
+      <div className="app-shell">
+        <main className="content">
+          <Login onLogin={setMe} />
+        </main>
+      </div>
+    );
+  }
+  const visibleNav = nav.filter((n) => me.role === "admin" || !ADMIN_ONLY.includes(n.key));
 
   return (
     <div className="app-shell">
@@ -70,8 +98,14 @@ export default function App() {
           <span className="brand-glow">B3nB0x</span> Studio
           <div className="brand-sub">LLM Manager</div>
         </div>
+        <div className="brand-sub">
+          {me.name} · {me.role}
+          {me.auth_enabled !== false && (
+            <button className="nav-item" onClick={logout}>Abmelden</button>
+          )}
+        </div>
         <nav className="sidebar-nav">
-          {nav.map((n) => (
+          {visibleNav.map((n) => (
             <button
               key={n.key}
               onClick={() => setPage(n.key)}
@@ -96,16 +130,14 @@ export default function App() {
         {page === "sessions" && <Sessions />}
         {page === "audit" && <Audit />}
         {page === "guard" && <Guard />}
-        {page === "login" && <Login />}
         {page === "ratelimit" && <RateLimit />}
-        {page === "users" && <Users />}
+        {page === "users" && me.role === "admin" && <Users />}
       </main>
       <aside className="hint-panel">
         <h3>Kurzhilfe</h3>
         <p>{HINTS[page] ?? "Wähle links einen Bereich."}</p>
         <p className="hint-foot">
-          Erst einloggen (Login), dann loslegen. Bei Fragen hilft der
-          Dashboard-Status: Zeigt, ob Backends und Modelle erreichbar sind.
+          Bei Fragen hilft der Dashboard-Status: Zeigt, ob Backends und Modelle erreichbar sind.
         </p>
       </aside>
     </div>
