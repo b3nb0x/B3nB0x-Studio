@@ -89,12 +89,19 @@ impl UserStore {
         Ok(added)
     }
 
+    /// Alle Nutzer. Panikfrei: DB-Fehler werden geloggt, es wird geliefert was lesbar ist.
     pub fn list(&self) -> Vec<UserEntry> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stmt = conn
+        let mut stmt = match conn
             .prepare("SELECT name, role, active, key_hash != '', source FROM users ORDER BY name")
-            .expect("users-Query");
-        stmt.query_map([], |row| {
+        {
+            Ok(stmt) => stmt,
+            Err(e) => {
+                tracing::warn!("users-Query vorbereiten fehlgeschlagen: {e}");
+                return vec![];
+            }
+        };
+        let rows = match stmt.query_map([], |row| {
             Ok(UserEntry {
                 name: row.get(0)?,
                 role: row.get(1)?,
@@ -102,9 +109,17 @@ impl UserStore {
                 has_key: row.get(3)?,
                 source: row.get(4)?,
             })
+        }) {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!("users-Query fehlgeschlagen: {e}");
+                return vec![];
+            }
+        };
+        rows.filter_map(|r| {
+            r.map_err(|e| tracing::warn!("users-Zeile nicht lesbar, uebersprungen: {e}"))
+                .ok()
         })
-        .expect("users-Query")
-        .filter_map(Result::ok)
         .collect()
     }
 

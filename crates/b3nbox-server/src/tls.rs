@@ -46,20 +46,29 @@ fn generate_self_signed(cert_file: &str, key_file: &str) -> Result<(), String> {
     let certified_key = rcgen::generate_simple_self_signed(vec![
         "b3nbox-studio.local".to_string(),
         "localhost".to_string(),
+        "127.0.0.1".to_string(), // rcgen erkennt IPs und legt einen IP-SAN an
     ])
     .map_err(|e| format!("Self-Signed-Generierung fehlgeschlagen: {e}"))?;
 
     let cert_pem = certified_key.cert.pem();
     let key_pem = certified_key.key_pair.serialize_pem();
 
-    // Private Keys duerfen nicht world-readable landen (Unix: 0600).
+    // Private Keys duerfen nicht world-readable landen (Unix: 0600) - Modus
+    // direkt beim Anlegen setzen, damit kein Zeitfenster mit 0644 entsteht.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let key_permissions = std::fs::Permissions::from_mode(0o600);
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
         std::fs::write(cert_file, &cert_pem).map_err(|e| e.to_string())?;
-        std::fs::write(key_file, &key_pem).map_err(|e| e.to_string())?;
-        std::fs::set_permissions(key_file, key_permissions).map_err(|e| e.to_string())?;
+        // Alte Datei entfernen: mode() greift nur beim Neuanlegen.
+        let _ = std::fs::remove_file(key_file);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(key_file)
+            .and_then(|mut f| f.write_all(key_pem.as_bytes()))
+            .map_err(|e| e.to_string())?;
     }
     #[cfg(not(unix))]
     {
