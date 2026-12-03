@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::net::IpAddr;
+use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -113,11 +114,17 @@ struct Session {
     expires_at: Instant,
 }
 
+/// Fehlversuche pro Client-IP, bevor gedrosselt wird (Brute-Force-Schutz).
+pub const MAX_AUTH_FAILURES: u32 = 10;
+const FAILURE_WINDOW: Duration = Duration::from_secs(60);
+
 pub struct Auth {
     enabled: bool,
     keys: Vec<(String, AuthInfo)>,
     session_ttl: Duration,
     sessions: RwLock<HashMap<String, Session>>,
+    /// IP -> (Fehlversuche, Fensterbeginn); nur fehlgeschlagene Versuche zaehlen.
+    failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
 }
 
 impl Auth {
@@ -156,6 +163,7 @@ impl Auth {
             keys,
             session_ttl: Duration::from_secs(config.session_ttl_secs),
             sessions: RwLock::new(HashMap::new()),
+            failures: Mutex::new(HashMap::new()),
         })
     }
 
@@ -166,7 +174,12 @@ impl Auth {
     /// Prueft einen API-Key und legt eine Session an. Gibt den
     /// Session-Token zurueck.
     pub fn login(&self, api_key: &str) -> Option<String> {
-        let info = self.verify_key(api_key)?;
+        self.verify_key(api_key).map(|info| self.create_session(info))
+    }
+
+    /// Legt eine Session fuer bereits gepruefte Identitaet an (z. B. Nutzer
+    /// aus der Nutzer-Verwaltung).
+    pub fn create_session(&self, info: AuthInfo) -> String {
         let token = format!("bxsess-{}", uuid::Uuid::new_v4().simple());
         let mut sessions = self.sessions.write().unwrap();
         sessions.retain(|_, s| s.expires_at > Instant::now());
@@ -177,7 +190,17 @@ impl Auth {
                 expires_at: Instant::now() + self.session_ttl,
             },
         );
-        Some(token)
+        token
+    }
+
+    /// Beendet alle Sessions eines Nutzers (nach Deaktivierung).
+    pub fn revoke_sessions(&self, name: &str) {
+        self.sessions.write().unwrap().retain(|_, s| s.info.name != name);
+    }
+
+    /// true, wenn der Name schon einem Key aus der Config gehoert.
+    pub fn has_key_name(&self, name: &str) -> bool {
+        self.keys.iter().any(|(_, info)| info.name == name)
     }
 
     /// Prueft einen Bearer-Token (API-Key direkt oder Session-Token).
@@ -191,7 +214,24 @@ impl Auth {
         self.verify_key(token)
     }
 
-    fn verify_key(&self, api_key: &str) -> Option<AuthInfo> {
+    /// true, wenn diese IP im aktuellen Fenster zu viele Fehlversuche hatte.
+    pub fn is_throttled(&self, ip: IpAddr) -> bool {
+        let failures = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+        failures
+            .get(&ip)
+            .is_some_and(|(n, start)| *n >= MAX_AUTH_FAILURES && start.elapsed() < FAILURE_WINDOW)
+    }
+
+    /// Zaehlt einen fehlgeschlagenen Login/Token-Versuch fuer diese IP.
+    pub fn record_failure(&self, ip: IpAddr) {
+        let mut failures = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+        failures.retain(|_, (_, start)| start.elapsed() < FAILURE_WINDOW);
+        let entry = failures.entry(ip).or_insert((0, Instant::now()));
+        entry.0 += 1;
+    }
+
+    /// Prueft nur Config-Keys (keine Session-Tokens).
+    pub fn verify_key(&self, api_key: &str) -> Option<AuthInfo> {
         self.keys
             .iter()
             .find(|(key_hash, _)| verify_key_hash(api_key, key_hash))
@@ -297,6 +337,30 @@ mod tests {
         assert!(auth.verify(&token).is_some());
         assert!(auth.logout(&token));
         assert!(auth.verify(&token).is_none());
+    }
+
+    #[test]
+    fn external_session_revoked_by_name() {
+        let auth = Auth::new(&config_with_key("admin")).unwrap();
+        assert!(auth.has_key_name("test"));
+        assert!(!auth.has_key_name("anna"));
+        let token = auth.create_session(AuthInfo { name: "anna".into(), role: "user".into() });
+        assert_eq!(auth.verify(&token).unwrap().name, "anna");
+        auth.revoke_sessions("anna");
+        assert!(auth.verify(&token).is_none());
+    }
+
+    #[test]
+    fn failures_throttle_per_ip() {
+        let auth = Auth::new(&config_with_key("admin")).unwrap();
+        let ip: IpAddr = "10.0.0.1".parse().unwrap();
+        let other: IpAddr = "10.0.0.2".parse().unwrap();
+        for _ in 0..MAX_AUTH_FAILURES {
+            assert!(!auth.is_throttled(ip));
+            auth.record_failure(ip);
+        }
+        assert!(auth.is_throttled(ip));
+        assert!(!auth.is_throttled(other));
     }
 
     #[test]

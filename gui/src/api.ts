@@ -12,20 +12,53 @@ export function clearToken() {
   localStorage.removeItem("b3nbox_token");
 }
 
+export class ApiError extends Error {
+  // 0 = Netzwerkfehler/Timeout (keine HTTP-Antwort)
+  constructor(message: string, public status: number) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
+const seg = encodeURIComponent;
+
 async function req(path: string, init?: RequestInit): Promise<any> {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   const token = getToken();
   if (token) headers["Authorization"] = `Bearer ${token}`;
-  const resp = await fetch(`${BASE}${path}`, {
-    headers,
-    ...init,
-    signal: AbortSignal.timeout(30000),
-  });
-  if (!resp.ok) throw new Error(`API-Fehler ${resp.status}: ${await resp.text()}`);
-  const data = await resp.json();
+  let resp: Response;
+  try {
+    resp = await fetch(`${BASE}${path}`, {
+      headers,
+      ...init,
+      signal: AbortSignal.timeout(30000),
+    });
+  } catch {
+    throw new ApiError("Server nicht erreichbar", 0);
+  }
+  if (resp.status === 401 && token) {
+    // Session abgelaufen oder Server neu gestartet: zurueck zum Login
+    clearToken();
+    window.dispatchEvent(new Event("b3nbox-logout"));
+  }
+  // Nur das error-Feld des Servers weitergeben, nie den rohen Body
+  const data = await resp.json().catch(() => null);
+  const serverError = data && typeof data === "object" && typeof data.error === "string" ? data.error : null;
+  if (!resp.ok) throw new ApiError(serverError ?? `HTTP ${resp.status}`, resp.status);
   // Server liefert manche Fehler als 200 mit {"error": ...}
-  if (data && typeof data === "object" && data.error) throw new Error(data.error);
+  if (serverError) throw new ApiError(serverError, resp.status);
+  if (data === null) throw new ApiError("Ungültige Server-Antwort", resp.status);
   return data;
+}
+
+/** Benutzerfreundliche Fehlermeldung fuer die Anzeige. */
+export function errorText(e: unknown): string {
+  if (e instanceof ApiError) {
+    if (e.status === 403) return "Admin-Rolle erforderlich";
+    if (e.status === 429) return "Zu viele Anfragen, bitte kurz warten";
+    return e.message;
+  }
+  return e instanceof Error ? e.message : String(e);
 }
 
 export const api = {
@@ -33,7 +66,7 @@ export const api = {
   models: () => req("/v1/models"),
   routing: () => req("/v1/routing"),
   setRoute: (key: string, backend: string, model: string) =>
-    req(`/v1/routing/${key}`, { method: "PUT", body: JSON.stringify({ backend, model }) }),
+    req(`/v1/routing/${seg(key)}`, { method: "PUT", body: JSON.stringify({ backend, model }) }),
   chat: (route: string, messages: { role: string; content: string }[]) =>
     req("/v1/chat", { method: "POST", body: JSON.stringify({ route, messages }) }),
   startRun: (task: string) =>
@@ -44,7 +77,7 @@ export const api = {
   listTasks: () => req("/v1/tasks"),
   createTask: (task: Record<string, unknown>) =>
     req("/v1/tasks", { method: "POST", body: JSON.stringify(task) }),
-  runTask: (id: string) => req(`/v1/tasks/${id}/run`, { method: "POST", body: "{}" }),
+  runTask: (id: string) => req(`/v1/tasks/${seg(id)}/run`, { method: "POST", body: "{}" }),
   searchMemory: (q: string) => req(`/v1/memory?q=${encodeURIComponent(q)}`),
   recentMemory: (limit = 10) => req(`/v1/memory/recent?limit=${limit}`),
   addMemory: (kind: string, key: string, content: string) =>
@@ -72,7 +105,7 @@ export const api = {
   registerScript: (spec: { name: string; command: string; args: string[]; description: string }) =>
     req("/v1/scripts", { method: "POST", body: JSON.stringify(spec) }),
   runScript: (name: string, approval: boolean) =>
-    req(`/v1/scripts/${name}/run`, { method: "POST", body: JSON.stringify({ approval }) }),
+    req(`/v1/scripts/${seg(name)}/run`, { method: "POST", body: JSON.stringify({ approval }) }),
   listSchedule: () => req("/v1/schedule"),
   addSchedule: (entry: { name: string; script: string; args: string[]; every_seconds: number; approval_required: boolean }) =>
     req("/v1/schedule", { method: "POST", body: JSON.stringify(entry) }),
@@ -83,10 +116,10 @@ export const api = {
   listSessions: () => req("/v1/sessions"),
   createSession: (name: string) =>
     req("/v1/sessions", { method: "POST", body: JSON.stringify({ name }) }),
-  getSession: (id: string) => req(`/v1/sessions/${id}`),
-  deleteSession: (id: string) => req(`/v1/sessions/${id}`, { method: "DELETE" }),
+  getSession: (id: string) => req(`/v1/sessions/${seg(id)}`),
+  deleteSession: (id: string) => req(`/v1/sessions/${seg(id)}`, { method: "DELETE" }),
   sessionChat: (id: string, message: string) =>
-    req(`/v1/sessions/${id}/chat`, { method: "POST", body: JSON.stringify({ message }) }),
+    req(`/v1/sessions/${seg(id)}/chat`, { method: "POST", body: JSON.stringify({ message }) }),
   recentAudit: (limit: number) => req(`/v1/audit?limit=${limit}`),
   guardBlocked: () => req("/v1/guard/blocked"),
   rateLimit: () => req("/v1/rate-limit"),
@@ -100,6 +133,20 @@ export const api = {
     }),
   login: (key: string) =>
     req("/v1/auth/login", { method: "POST", body: JSON.stringify({ key }) }),
-  logout: () => req("/v1/auth/logout", { method: "POST", body: "{}" }),
+  // Token sofort lokal loeschen, Server-Session danach mit dem alten Token beenden
+  logout: () => {
+    const token = getToken();
+    clearToken();
+    return req("/v1/auth/logout", {
+      method: "POST",
+      body: "{}",
+      headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    });
+  },
   me: () => req("/v1/auth/me"),
+  users: () => req("/v1/users"),
+  activateUser: (name: string, role: string) =>
+    req("/v1/users", { method: "POST", body: JSON.stringify({ name, role }) }),
+  deactivateUser: (name: string) =>
+    req(`/v1/users/${encodeURIComponent(name)}`, { method: "DELETE" }),
 };

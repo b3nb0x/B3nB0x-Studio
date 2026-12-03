@@ -1,37 +1,35 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { api } from "../api";
+import { ErrorText, Loading, useAction, useLoad } from "../useLoad";
 
 export default function Memory() {
-  const [recent, setRecent] = useState<any[]>([]);
+  const { data, error, loading, reload } = useLoad(() => api.recentMemory(15));
+  const recent: any[] = data?.results ?? [];
+  const action = useAction();
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<any[] | null>(null);
   const [kind, setKind] = useState("project");
   const [key, setKey] = useState("");
   const [content, setContent] = useState("");
 
-  const load = () => api.recentMemory(15).then((r) => setRecent(r.results ?? []));
-  useEffect(() => {
-    load();
-  }, []);
-
   const search = async () => {
     if (!query) return;
-    const r = await api.searchMemory(query);
-    setResults(r.results ?? []);
+    const r = await action.run(() => api.searchMemory(query));
+    if (r) setResults(r.results ?? []);
   };
 
   const semanticSearch = async () => {
     if (!query) return;
-    const r = await api.searchSemantic(query);
-    setResults(r.results ?? r.error ?? []);
+    const r = await action.run(() => api.searchSemantic(query));
+    if (r) setResults(r.results ?? []);
   };
 
   const add = async () => {
     if (!key || !content) return;
-    await api.addMemory(kind, key, content);
+    if (!(await action.run(() => api.addMemory(kind, key, content)))) return;
     setKey("");
     setContent("");
-    load();
+    reload();
   };
 
   return (
@@ -41,12 +39,13 @@ export default function Memory() {
 
       <h3>Suchen</h3>
       <div style={{ display: "flex", gap: "0.5rem" }}>
-        <input style={{ flex: 1 }} placeholder="Suchbegriff" value={query} onChange={(e) => setQuery(e.target.value)} />
+        <input style={{ flex: 1 }} aria-label="Suchbegriff" placeholder="Suchbegriff" value={query} onChange={(e) => setQuery(e.target.value)} />
         <button onClick={search}>Suchen</button>
         <button onClick={semanticSearch} title="Benötigt Route 'embeddings' (z.B. nomic-embed-text)">
           Semantisch
         </button>
       </div>
+      <ErrorText error={action.error} />
       {results && (
         <ul>
           {results.length === 0 && <li>Keine Treffer</li>}
@@ -60,17 +59,19 @@ export default function Memory() {
 
       <h3>Eintrag hinzufügen</h3>
       <div style={{ display: "flex", gap: "0.5rem" }}>
-        <select value={kind} onChange={(e) => setKind(e.target.value)}>
+        <select aria-label="Art" value={kind} onChange={(e) => setKind(e.target.value)}>
           <option value="project">project</option>
           <option value="task">task</option>
           <option value="note">note</option>
         </select>
-        <input placeholder="key" value={key} onChange={(e) => setKey(e.target.value)} />
-        <input style={{ flex: 1 }} placeholder="inhalt" value={content} onChange={(e) => setContent(e.target.value)} />
+        <input aria-label="Schlüssel" placeholder="key" value={key} onChange={(e) => setKey(e.target.value)} />
+        <input style={{ flex: 1 }} aria-label="Inhalt" placeholder="inhalt" value={content} onChange={(e) => setContent(e.target.value)} />
         <button onClick={add}>Hinzufügen</button>
       </div>
 
       <h3>Letzte Einträge</h3>
+      <ErrorText error={error} />
+      <Loading loading={loading} />
       <ul>
         {recent.map((m) => (
           <li key={m.id}>

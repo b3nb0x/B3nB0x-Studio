@@ -1,25 +1,30 @@
 import { useState } from "react";
-import { api } from "../api";
+import { api, errorText } from "../api";
+import { ErrorText } from "../useLoad";
 
 export default function Agent() {
   const [task, setTask] = useState("");
   const [route, setRoute] = useState("agent");
-  const [maxIterations, setMaxIterations] = useState(8);
+  // als String, damit ein leeres Feld nicht still zu 0 wird
+  const [maxIterations, setMaxIterations] = useState("8");
   const [busy, setBusy] = useState(false);
   const [run, setRun] = useState<any>(null);
   const [error, setError] = useState<string | null>(null);
 
   const start = async () => {
-    if (!task) return;
+    if (!task || busy) return;
+    const n = Number(maxIterations);
+    if (!Number.isInteger(n) || n < 1 || n > 32) {
+      setError("Max. Iterationen: ganze Zahl von 1 bis 32");
+      return;
+    }
     setBusy(true);
     setError(null);
     setRun(null);
     try {
-      const result = await api.agentRun(task, route, maxIterations);
-      if (result.error) setError(result.error);
-      else setRun(result);
+      setRun(await api.agentRun(task, route, n));
     } catch (e) {
-      setError(String(e));
+      setError(errorText(e));
     } finally {
       setBusy(false);
     }
@@ -31,29 +36,37 @@ export default function Agent() {
       <p>
         Der Agent löst Aufgaben selbstständig mit Tools (MCP) — Schritt für Schritt, mit Zwischenschritten und Tool-Aufrufen.
       </p>
-      <div style={{ display: "flex", gap: "0.5rem" }}>
+      <form
+        style={{ display: "flex", gap: "0.5rem" }}
+        onSubmit={(e) => {
+          e.preventDefault();
+          start();
+        }}
+      >
         <input
           style={{ flex: 1 }}
+          aria-label="Aufgabe"
           placeholder="Aufgabe (z.B. 'Lies die Projektdateien und fasse die Struktur zusammen')"
           value={task}
           onChange={(e) => setTask(e.target.value)}
         />
-        <input placeholder="route" value={route} onChange={(e) => setRoute(e.target.value)} style={{ width: 100 }} />
+        <input aria-label="Route" placeholder="route" value={route} onChange={(e) => setRoute(e.target.value)} style={{ width: 100 }} />
         <input
           type="number"
           min={1}
           max={32}
           value={maxIterations}
-          onChange={(e) => setMaxIterations(Number(e.target.value))}
+          onChange={(e) => setMaxIterations(e.target.value)}
           style={{ width: 70 }}
           title="Max. Iterationen"
+          aria-label="Max. Iterationen"
         />
-        <button onClick={start} disabled={busy}>
+        <button type="submit" disabled={busy}>
           {busy ? "Agent läuft..." : "Starten"}
         </button>
-      </div>
+      </form>
 
-      {error && <p style={{ color: "crimson" }}>{error}</p>}
+      <ErrorText error={error} />
 
       {run && (
         <div>

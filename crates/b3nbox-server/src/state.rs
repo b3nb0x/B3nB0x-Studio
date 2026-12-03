@@ -1,6 +1,7 @@
 use b3nbox_core::agent::AgentLoop;
 use b3nbox_core::auth::Auth;
 use b3nbox_core::ratelimit::RateLimiter;
+use b3nbox_core::users::UserStore;
 use b3nbox_core::mcp::McpRegistry;
 use b3nbox_core::guard::Guard;
 use b3nbox_core::memory::MemoryLayer;
@@ -28,6 +29,7 @@ pub struct AppState {
     pub guard: Arc<Guard>,
     pub auth: Arc<Auth>,
     pub rate_limiter: Arc<RateLimiter>,
+    pub users: Option<Arc<UserStore>>,
     pub tasks: Arc<RwLock<HashMap<String, serde_json::Value>>>,
 }
 
@@ -41,6 +43,7 @@ pub struct Components {
     pub guard: Arc<Guard>,
     pub auth: Arc<Auth>,
     pub rate_limiter: Arc<RateLimiter>,
+    pub users: Option<Arc<b3nbox_core::users::UserStore>>,
 }
 
 impl AppState {
@@ -59,6 +62,7 @@ impl AppState {
             guard,
             auth,
             rate_limiter,
+            users,
         } = components;
         Self {
             pipeline: Arc::new(Pipeline::new(router.clone(), memory.clone(), guard.clone())),
@@ -74,6 +78,7 @@ impl AppState {
             guard,
             auth,
             rate_limiter,
+            users,
             tasks: Arc::new(RwLock::new(HashMap::new())),
         }
     }

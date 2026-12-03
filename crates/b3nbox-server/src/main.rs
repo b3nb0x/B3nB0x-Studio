@@ -201,6 +201,27 @@ async fn main() {
         );
     }
 
+    // Nutzer-Verwaltung auf Basis der PC-Benutzer (SQLite). Kandidaten aus
+    // /etc/passwd werden als inaktive Eintraege geseedet; der Admin aktiviert
+    // sie in der Web-GUI, setzt die Rolle und erhaelt den API-Key (einmalig).
+    if let Err(e) = std::fs::create_dir_all("data") {
+        tracing::warn!("Datenverzeichnis 'data' nicht anlegbar ({e})");
+    }
+    let users = match b3nbox_core::users::UserStore::open("data/b3nbox-users.db") {
+        Ok(store) => {
+            match store.seed_pc_users() {
+                Ok(n) if n > 0 => tracing::info!("{} PC-Benutzer als Kandidaten eingetragen", n),
+                Ok(_) => {}
+                Err(e) => tracing::warn!("PC-Benutzer konnten nicht geseedet werden: {e}"),
+            }
+            Some(Arc::new(store))
+        }
+        Err(e) => {
+            tracing::warn!("Nutzer-Verwaltung deaktiviert ({e})");
+            None
+        }
+    };
+
     let app_state = AppState::new(
         router,
         state::Components {
@@ -213,6 +234,7 @@ async fn main() {
             guard,
             auth,
             rate_limiter,
+            users,
         },
     );
 
@@ -243,6 +265,9 @@ async fn main() {
             get(|| async { axum::Json(serde_json::json!({ "service": "B3nBox Studio LLM Manager", "docs": "/v1/models, /v1/chat, /v1/routing, /v1/pipeline, /v1/tasks" })) }),
         )
     };
+    let app = api::harden(app, config.server.https);
+    // Peer-IP fuer den Login-/Token-Brute-Force-Schutz (ConnectInfo)
+    let make_service = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
 
     let addr = format!("{}:{}", config.server.host, config.server.port);
     if config.server.https {
@@ -257,7 +282,7 @@ async fn main() {
                 let handle = axum_server::Handle::new();
                 axum_server::bind_rustls(addr.parse().expect("Adresse ungültig"), tls_config)
                     .handle(handle)
-                    .serve(app.into_make_service())
+                    .serve(make_service)
                     .await
                     .unwrap();
             }
@@ -269,6 +294,6 @@ async fn main() {
         tracing::warn!("HTTP-Modus (unverschlüsselt) - für Netzwerkzugriff https = true empfehlen");
         tracing::info!("B3nBox LLM Manager startet auf http://{addr}");
         let listener = tokio::net::TcpListener::bind(&addr).await.expect("Port-Bindung fehlgeschlagen");
-        axum::serve(listener, app).await.unwrap();
+        axum::serve(listener, make_service).await.unwrap();
     }
 }

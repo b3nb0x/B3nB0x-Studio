@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { api, ApiError, errorText } from "./api";
 import Dashboard from "./pages/Dashboard";
 import Routing from "./pages/Routing";
 import Pipeline from "./pages/Pipeline";
@@ -13,6 +14,7 @@ import Audit from "./pages/Audit";
 import Guard from "./pages/Guard";
 import Login from "./pages/Login";
 import RateLimit from "./pages/RateLimit";
+import Users from "./pages/Users";
 
 type Page =
   | "dashboard"
@@ -27,8 +29,8 @@ type Page =
   | "sessions"
   | "audit"
   | "guard"
-  | "login"
-  | "ratelimit";
+  | "ratelimit"
+  | "users";
 
 const nav: { key: Page; label: string; hint: string }[] = [
   { key: "dashboard", label: "Dashboard", hint: "Übersicht: Backends, Modelle, Status" },
@@ -43,8 +45,8 @@ const nav: { key: Page; label: string; hint: string }[] = [
   { key: "sessions", label: "Sessions", hint: "Gespräche mit Verlauf" },
   { key: "audit", label: "Audit", hint: "Protokoll aller LLM-Interaktionen" },
   { key: "guard", label: "Guard", hint: "Injection-Schutz-Protokoll" },
-  { key: "login", label: "Login", hint: "Mit API-Key anmelden" },
   { key: "ratelimit", label: "Rate-Limit", hint: "Limits ansehen und anpassen (Admin)" },
+  { key: "users", label: "Nutzer", hint: "PC-Benutzer aktivieren, Rollen setzen, API-Key erzeugen (Admin)" },
 ];
 
 const HINTS: Partial<Record<Page, string>> = {
@@ -53,12 +55,83 @@ const HINTS: Partial<Record<Page, string>> = {
   pipeline: "Vier Phasen, vier Modelle: Analyse, Plan, Implementieren, Kontrolle — jede Phase live umschaltbar.",
   mcp: "Server aus der Grundauswahl per Klick hinzufügen — keine TOML-Datei nötig.",
   sessions: "Gespräche bleiben mit Verlauf gespeichert. Token nach dem Login wird lokal gespeichert.",
-  login: "Dein API-Key erzeugt eine Session. Der Key selbst wird nie gespeichert — nur ein Hash.",
   ratelimit: "Admin darf Limits zur Laufzeit ändern; LLM-Endpunkte haben ein eigenes, niedrigeres Limit.",
 };
 
+type Me = { name: string; role: string; auth_enabled?: boolean };
+const ADMIN_ONLY: Page[] = ["users", "audit", "guard", "tasks", "memory", "ratelimit"];
+
 export default function App() {
   const [page, setPage] = useState<Page>("dashboard");
+  // undefined = wird noch geprueft, null = nicht angemeldet
+  const [me, setMe] = useState<Me | null | undefined>(undefined);
+  // Fehler beim Pruefen der Session, der kein 401/403 ist (z.B. Server down)
+  const [meError, setMeError] = useState<string | null>(null);
+
+  const fetchMe = () =>
+    api
+      .me()
+      // spaete Antwort nach Abmeldung (me === null) verwerfen
+      .then((u) => setMe((cur) => (cur === null ? cur : u)))
+      .catch((e) => {
+        if (e instanceof ApiError && (e.status === 401 || e.status === 403)) setMe(null);
+        else setMeError(e instanceof ApiError && e.status === 0 ? "Server nicht erreichbar" : `Fehler: ${errorText(e)}`);
+      });
+
+  useEffect(() => {
+    fetchMe();
+    const onLogout = () => {
+      setMe(null);
+      setPage("dashboard");
+    };
+    window.addEventListener("b3nbox-logout", onLogout);
+    return () => window.removeEventListener("b3nbox-logout", onLogout);
+  }, []);
+
+  const retry = () => {
+    setMeError(null);
+    fetchMe();
+  };
+
+  const logout = () => {
+    api.logout().catch(() => {}); // loescht das Token sofort, Server-Antwort egal
+    setMe(null);
+    setPage("dashboard");
+  };
+
+  if (meError) {
+    return (
+      <div className="app-shell">
+        <main className="content">
+          <p role="alert" className="error">
+            {meError}
+          </p>
+          <button onClick={retry}>Erneut versuchen</button>
+        </main>
+      </div>
+    );
+  }
+  if (me === undefined) {
+    return (
+      <div className="app-shell">
+        <main className="content">
+          <p aria-live="polite">Lade…</p>
+        </main>
+      </div>
+    );
+  }
+  if (me === null) {
+    return (
+      <div className="app-shell">
+        <main className="content">
+          <Login onLogin={setMe} />
+        </main>
+      </div>
+    );
+  }
+  const admin = me.role === "admin";
+  const visibleNav = nav.filter((n) => admin || !ADMIN_ONLY.includes(n.key));
+  const allowed = (p: Page) => admin || !ADMIN_ONLY.includes(p);
 
   return (
     <div className="app-shell">
@@ -67,13 +140,20 @@ export default function App() {
           <span className="brand-glow">B3nB0x</span> Studio
           <div className="brand-sub">LLM Manager</div>
         </div>
+        <div className="brand-sub">
+          {me.name} · {me.role}
+          {me.auth_enabled !== false && (
+            <button className="nav-item" onClick={logout}>Abmelden</button>
+          )}
+        </div>
         <nav className="sidebar-nav">
-          {nav.map((n) => (
+          {visibleNav.map((n) => (
             <button
               key={n.key}
               onClick={() => setPage(n.key)}
               title={n.hint}
               className={page === n.key ? "nav-item active" : "nav-item"}
+              aria-current={page === n.key ? "page" : undefined}
             >
               {n.label}
             </button>
@@ -82,26 +162,25 @@ export default function App() {
       </aside>
       <main className="content">
         {page === "dashboard" && <Dashboard />}
-        {page === "routing" && <Routing />}
-        {page === "pipeline" && <Pipeline />}
-        {page === "tasks" && <Tasks />}
-        {page === "memory" && <Memory />}
-        {page === "permissions" && <Permissions />}
-        {page === "mcp" && <Mcp />}
+        {page === "routing" && <Routing admin={admin} />}
+        {page === "pipeline" && <Pipeline admin={admin} />}
+        {page === "tasks" && allowed(page) && <Tasks />}
+        {page === "memory" && allowed(page) && <Memory />}
+        {page === "permissions" && <Permissions admin={admin} />}
+        {page === "mcp" && <Mcp admin={admin} />}
         {page === "agent" && <Agent />}
-        {page === "scripts" && <Scripts />}
+        {page === "scripts" && <Scripts admin={admin} />}
         {page === "sessions" && <Sessions />}
-        {page === "audit" && <Audit />}
-        {page === "guard" && <Guard />}
-        {page === "login" && <Login />}
-        {page === "ratelimit" && <RateLimit />}
+        {page === "audit" && allowed(page) && <Audit />}
+        {page === "guard" && allowed(page) && <Guard />}
+        {page === "ratelimit" && allowed(page) && <RateLimit />}
+        {page === "users" && allowed(page) && <Users />}
       </main>
       <aside className="hint-panel">
         <h3>Kurzhilfe</h3>
         <p>{HINTS[page] ?? "Wähle links einen Bereich."}</p>
         <p className="hint-foot">
-          Erst einloggen (Login), dann loslegen. Bei Fragen hilft der
-          Dashboard-Status: Zeigt, ob Backends und Modelle erreichbar sind.
+          Bei Fragen hilft der Dashboard-Status: Zeigt, ob Backends und Modelle erreichbar sind.
         </p>
       </aside>
     </div>

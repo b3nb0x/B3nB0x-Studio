@@ -12,6 +12,7 @@ pub mod memory;
 pub mod native;
 pub mod permissions;
 pub mod ratelimit;
+pub mod users;
 pub mod pipeline;
 pub mod router;
 pub mod stream;

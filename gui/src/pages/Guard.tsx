@@ -1,21 +1,8 @@
-import { useEffect, useState } from "react";
 import { api } from "../api";
+import { ErrorText, Loading, useLoad } from "../useLoad";
 
 export default function Guard() {
-  const [data, setData] = useState<any>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  const load = () =>
-    api.guardBlocked().then((r) => {
-      if (r.error) setError(r.error);
-      else setData(r);
-    });
-
-  useEffect(() => {
-    load();
-    const timer = setInterval(load, 5000);
-    return () => clearInterval(timer);
-  }, []);
+  const { data, error, loading } = useLoad(api.guardBlocked, 5000);
 
   const config = data?.config;
   const blocked = data?.blocked ?? [];
@@ -28,7 +15,8 @@ export default function Guard() {
         LLM-Klassifikator. Aktualisiert alle 5s.
       </p>
 
-      {error && <p style={{ color: "crimson" }}>{error}</p>}
+      <ErrorText error={error} />
+      <Loading loading={loading} />
 
       {config && (
         <div
@@ -82,7 +70,7 @@ export default function Guard() {
           ))}
         </tbody>
       </table>
-      {blocked.length === 0 && (
+      {blocked.length === 0 && !loading && !error && (
         <p style={{ color: "#94a3b8" }}>Keine geblockten Versuche — entweder ruhiges System oder Guard im log-only-Modus.</p>
       )}
     </section>

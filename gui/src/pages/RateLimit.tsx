@@ -1,41 +1,40 @@
-import { useEffect, useState } from "react";
-import { api } from "../api";
+import { useEffect, useRef, useState } from "react";
+import { api, errorText } from "../api";
+import { ErrorText, Loading, useLoad } from "../useLoad";
 
 export default function RateLimit() {
-  const [status, setStatus] = useState<{
+  const { data: status, error: loadError, loading, reload } = useLoad<{
     enabled: boolean;
     requests_per_minute: number;
     llm_requests_per_minute: number;
-  } | null>(null);
+  }>(api.rateLimit, 10000);
+  const formFilled = useRef(false);
   const [rpm, setRpm] = useState("150");
   const [llmRpm, setLlmRpm] = useState("30");
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const load = () =>
-    api.rateLimit().then((r) => {
-      setStatus(r);
-      setRpm(String(r.requests_per_minute));
-      setLlmRpm(String(r.llm_requests_per_minute));
-    });
-
+  // Formular nur beim ersten Laden befuellen, damit Polling keine Eingaben ueberschreibt
   useEffect(() => {
-    load();
-    const timer = setInterval(load, 10000);
-    return () => clearInterval(timer);
-  }, []);
+    if (!status || formFilled.current) return;
+    formFilled.current = true;
+    setRpm(String(status.requests_per_minute));
+    setLlmRpm(String(status.llm_requests_per_minute));
+  }, [status]);
 
   const save = async () => {
     setError(null);
     setMessage(null);
     try {
       const r = await api.updateRateLimit(Number(rpm), Number(llmRpm));
-      setStatus(r);
+      setRpm(String(r.requests_per_minute));
+      setLlmRpm(String(r.llm_requests_per_minute));
+      reload();
       setMessage(
         `Gespeichert: ${r.requests_per_minute} Requests/min, ${r.llm_requests_per_minute} LLM-Requests/min`
       );
     } catch (e) {
-      setError(String(e).includes("403") ? "Admin-Rolle erforderlich" : String(e));
+      setError(errorText(e));
     }
   };
 
@@ -47,6 +46,8 @@ export default function RateLimit() {
         niedrigeres Limit. Änderungen greifen sofort (nur Admin).
       </p>
 
+      <ErrorText error={loadError} />
+      <Loading loading={loading} />
       {status && (
         <div
           style={{
@@ -92,7 +93,7 @@ export default function RateLimit() {
         <button onClick={save}>Speichern</button>
       </div>
       {message && <p style={{ color: "green" }}>{message}</p>}
-      {error && <p style={{ color: "crimson" }}>{error}</p>}
+      <ErrorText error={error} />
     </section>
   );
 }

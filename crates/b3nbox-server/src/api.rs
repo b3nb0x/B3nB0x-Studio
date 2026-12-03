@@ -8,7 +8,45 @@ use b3nbox_core::config::RouteTarget;
 use b3nbox_core::types::{ChatRequest, Phase};
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use serde_json::json;
+
+/// Peer-Adresse aus `into_make_service_with_connect_info`; fehlt in Tests.
+type Peer = Option<axum::Extension<axum::extract::ConnectInfo<SocketAddr>>>;
+
+// Ohne ConnectInfo (Tests, eingebettete Router) teilen sich alle Clients einen Bucket.
+fn peer_ip(peer: Option<&axum::extract::ConnectInfo<SocketAddr>>) -> IpAddr {
+    peer.map(|c| c.0.ip()).unwrap_or(IpAddr::from([0, 0, 0, 0]))
+}
+
+fn too_many_attempts() -> axum::response::Response {
+    (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": "Zu viele Fehlversuche, bitte spaeter erneut versuchen" })))
+        .into_response()
+}
+
+const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
+                   connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+
+/// Security-Header und Body-Limit fuer alle Antworten (API und GUI).
+/// HSTS nur mit HTTPS, sonst wuerde der Browser HTTP-Zugriffe blockieren.
+pub fn harden(app: AxumRouter, https: bool) -> AxumRouter {
+    use axum::http::{header, HeaderValue};
+    use tower_http::set_header::SetResponseHeaderLayer;
+    let mut app = app
+        .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
+        .layer(SetResponseHeaderLayer::if_not_present(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP)))
+        .layer(SetResponseHeaderLayer::if_not_present(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY")))
+        .layer(SetResponseHeaderLayer::if_not_present(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")))
+        .layer(SetResponseHeaderLayer::if_not_present(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer")));
+    if https {
+        app = app.layer(SetResponseHeaderLayer::if_not_present(
+            header::STRICT_TRANSPORT_SECURITY,
+            // kurz: bei selbstsigniertem Zertifikat sonst ein Jahr lang keine Ausnahme im Browser
+            HeaderValue::from_static("max-age=86400"),
+        ));
+    }
+    app
+}
 
 pub fn routes() -> AxumRouter<AppState> {
     AxumRouter::new()
@@ -47,6 +85,8 @@ pub fn routes() -> AxumRouter<AppState> {
         .route("/v1/auth/logout", post(auth_logout))
         .route("/v1/auth/me", get(auth_me))
         .route("/v1/rate-limit", get(get_rate_limit).post(update_rate_limit))
+        .route("/v1/users", get(list_users).post(activate_user))
+        .route("/v1/users/{name}", axum::routing::delete(deactivate_user))
 }
 
 async fn health() -> Json<serde_json::Value> {
@@ -299,11 +339,32 @@ async fn recent_audit(
     }
 }
 
-async fn list_sessions(State(state): State<AppState>) -> Json<serde_json::Value> {
+/// Vom auth_middleware gesetzte Identitaet; fehlt, wenn Auth aus ist.
+type Caller = Option<axum::Extension<b3nbox_core::auth::AuthInfo>>;
+
+/// `None` = alle Sessions (Admin oder Auth aus), `Some(name)` = nur eigene.
+fn session_owner_filter(caller: &Caller) -> Option<String> {
+    match caller {
+        Some(axum::Extension(info)) if !info.is_admin() => Some(info.name.clone()),
+        _ => None,
+    }
+}
+
+fn may_access_session(sessions: &b3nbox_core::sessions::SessionStore, id: &str, caller: &Caller) -> bool {
+    match session_owner_filter(caller) {
+        None => true,
+        Some(me) => sessions.owner_of(id).as_deref() == Some(me.as_str()),
+    }
+}
+
+// Fremde Sessions melden "nicht gefunden", damit ihre Existenz nicht durchsickert.
+const SESSION_NOT_FOUND: &str = "Session nicht gefunden";
+
+async fn list_sessions(State(state): State<AppState>, caller: Caller) -> Json<serde_json::Value> {
     let Some(sessions) = &state.sessions else {
         return Json(json!({ "error": "Session-Store nicht aktiviert" }));
     };
-    match sessions.list_sessions() {
+    match sessions.list_sessions(session_owner_filter(&caller).as_deref()) {
         Ok(list) => Json(json!({ "sessions": list })),
         Err(e) => Json(json!({ "error": e })),
     }
@@ -314,30 +375,41 @@ struct CreateSessionBody {
     name: String,
 }
 
-async fn create_session(State(state): State<AppState>, Json(body): Json<CreateSessionBody>) -> Json<serde_json::Value> {
+async fn create_session(
+    State(state): State<AppState>,
+    caller: Caller,
+    Json(body): Json<CreateSessionBody>,
+) -> Json<serde_json::Value> {
     let Some(sessions) = &state.sessions else {
         return Json(json!({ "error": "Session-Store nicht aktiviert" }));
     };
-    match sessions.create_session(&body.name) {
+    let owner = caller.map(|axum::Extension(i)| i.name).unwrap_or_default();
+    match sessions.create_session(&body.name, &owner) {
         Ok(session) => Json(serde_json::to_value(session).unwrap()),
         Err(e) => Json(json!({ "error": e })),
     }
 }
 
-async fn get_session(State(state): State<AppState>, Path(id): Path<String>) -> Json<serde_json::Value> {
+async fn get_session(State(state): State<AppState>, caller: Caller, Path(id): Path<String>) -> Json<serde_json::Value> {
     let Some(sessions) = &state.sessions else {
         return Json(json!({ "error": "Session-Store nicht aktiviert" }));
     };
+    if !may_access_session(sessions, &id, &caller) {
+        return Json(json!({ "error": SESSION_NOT_FOUND }));
+    }
     match sessions.history(&id) {
         Ok(history) => Json(json!({ "id": id, "messages": history })),
         Err(e) => Json(json!({ "error": e })),
     }
 }
 
-async fn delete_session(State(state): State<AppState>, Path(id): Path<String>) -> Json<serde_json::Value> {
+async fn delete_session(State(state): State<AppState>, caller: Caller, Path(id): Path<String>) -> Json<serde_json::Value> {
     let Some(sessions) = &state.sessions else {
         return Json(json!({ "error": "Session-Store nicht aktiviert" }));
     };
+    if !may_access_session(sessions, &id, &caller) {
+        return Json(json!({ "status": "not-found" }));
+    }
     match sessions.delete_session(&id) {
         Ok(deleted) => Json(json!({ "status": if deleted { "deleted" } else { "not-found" } })),
         Err(e) => Json(json!({ "error": e })),
@@ -357,12 +429,16 @@ struct SessionChatBody {
 
 async fn session_chat(
     State(state): State<AppState>,
+    caller: Caller,
     Path(id): Path<String>,
     Json(body): Json<SessionChatBody>,
 ) -> Json<serde_json::Value> {
     let Some(sessions) = &state.sessions else {
         return Json(json!({ "error": "Session-Store nicht aktiviert" }));
     };
+    if !may_access_session(sessions, &id, &caller) {
+        return Json(json!({ "error": SESSION_NOT_FOUND }));
+    }
     let check = state.permissions.check("chat", body.route.as_deref());
     if !check.allowed {
         return Json(json!({ "error": "Verweigert durch Permission-System", "check": check }));
@@ -406,8 +482,12 @@ async fn session_chat(
     };
     match state.router.chat(&request, &route).await {
         Ok(resp) => {
-            let _ = sessions.add_message(&id, "user", &body.message);
-            let _ = sessions.add_message(&id, "assistant", &resp.content);
+            // Antwort trotzdem liefern; Verlust der History wird geloggt
+            match sessions.add_exchange(&id, &body.message, &resp.content) {
+                Ok(true) => {}
+                Ok(false) => tracing::warn!("Session {id} waehrend des Chats geloescht, Verlauf nicht gespeichert"),
+                Err(e) => tracing::warn!("Session {id}: Verlauf nicht gespeichert: {e}"),
+            }
             Json(json!({
                 "backend": resp.backend,
                 "model": resp.model,
@@ -536,6 +616,9 @@ async fn check_permission(State(state): State<AppState>, Json(body): Json<CheckB
 
 const EXEMPT_PATHS: &[&str] = &["/", "/health", "/v1/auth/login"];
 
+/// Endpunkte, die lesend UND schreibend nur Admins offenstehen.
+const ADMIN_ONLY_PATHS: &[&str] = &["/v1/audit", "/v1/guard", "/v1/tasks", "/v1/memory", "/v1/users"];
+
 /// Endpunkte, deren veraendernde Methoden (POST/PUT/DELETE) Admin-Rolle
 /// erfordern.
 const ADMIN_WRITE_PATHS: &[&str] = &[
@@ -559,11 +642,10 @@ pub async fn auth_middleware(
 
     let path = request.uri().path().to_string();
     let method = request.method().clone();
-    if EXEMPT_PATHS.contains(&path.as_str())
-        || (method == axum::http::Method::GET && path.starts_with("/v1/permissions/check"))
-    {
+    if EXEMPT_PATHS.contains(&path.as_str()) {
         return next.run(request).await;
     }
+    let ip = peer_ip(request.extensions().get());
 
     let token = request
         .headers()
@@ -575,13 +657,31 @@ pub async fn auth_middleware(
     let Some(token) = token else {
         return (StatusCode::UNAUTHORIZED, "Missing Authorization: Bearer <token>").into_response();
     };
+    if state.auth.is_throttled(ip) {
+        return too_many_attempts();
+    }
 
-    let Some(info) = state.auth.verify(&token) else {
+    let info = state
+        .auth
+        .verify(&token)
+        .or_else(|| {
+            // Nutzer-Verwaltung: Bearer-Token gegen aktive PC-/lokale Nutzer
+            // pruefen (SHA-512-Hash in data/b3nbox-users.db).
+            state
+                .users
+                .as_ref()
+                .and_then(|users| users.verify_key(&token))
+                .map(|(name, role)| b3nbox_core::auth::AuthInfo { name, role })
+        });
+    let Some(info) = info else {
+        state.auth.record_failure(ip);
         return (StatusCode::UNAUTHORIZED, "Ungueltiger Token oder Key").into_response();
     };
 
     let is_write = method != axum::http::Method::GET;
-    if is_write && ADMIN_WRITE_PATHS.iter().any(|p| path.starts_with(p)) && !info.is_admin() {
+    let admin_only = ADMIN_ONLY_PATHS.iter().any(|p| path.starts_with(p))
+        || (is_write && ADMIN_WRITE_PATHS.iter().any(|p| path.starts_with(p)));
+    if admin_only && !info.is_admin() {
         return (
             StatusCode::FORBIDDEN,
             "Admin-Rolle erforderlich fuer diese Aktion",
@@ -644,30 +744,25 @@ struct LoginBody {
     key: String,
 }
 
-async fn auth_login(State(state): State<AppState>, Json(body): Json<LoginBody>) -> (StatusCode, Json<serde_json::Value>) {
-    // Brute-Force-Schutz: Login-Versuche teilen sich ein globales
-    // LLM-Limit-Budget (30/min), bevor der Key geprueft wird.
-    if let Err(retry) = state.rate_limiter.check_llm("login") {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(json!({ "error": format!("Zu viele Login-Versuche, warte {retry}s") })),
-        );
+async fn auth_login(State(state): State<AppState>, peer: Peer, Json(body): Json<LoginBody>) -> axum::response::Response {
+    // Brute-Force-Schutz pro Client-IP; nur Fehlversuche zaehlen.
+    let ip = peer_ip(peer.as_ref().map(|axum::Extension(c)| c));
+    if state.auth.is_throttled(ip) {
+        return too_many_attempts();
     }
-    match state.auth.login(&body.key) {
-        Some(token) => {
-            let info = state
-                .auth
-                .verify(&token)
-                .unwrap_or(b3nbox_core::auth::AuthInfo {
-                    name: String::new(),
-                    role: String::new(),
-                });
-            (
-                StatusCode::OK,
-                Json(json!({ "token": token, "name": info.name, "role": info.role })),
-            )
+    let info = state.auth.verify_key(&body.key).or_else(|| {
+        let (name, role) = state.users.as_ref()?.verify_key(&body.key)?;
+        Some(b3nbox_core::auth::AuthInfo { name, role })
+    });
+    match info {
+        Some(info) => {
+            let token = state.auth.create_session(info.clone());
+            Json(json!({ "token": token, "name": info.name, "role": info.role })).into_response()
         }
-        None => (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Ungueltiger Key" }))),
+        None => {
+            state.auth.record_failure(ip);
+            (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Ungueltiger Key" }))).into_response()
+        }
     }
 }
 
@@ -685,28 +780,28 @@ async fn auth_logout(
     }
 }
 
-async fn auth_me(
-    State(state): State<AppState>,
-    headers: axum::http::header::HeaderMap,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-    let token = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-    match state.auth.verify(token) {
-        Some(info) => Ok(Json(serde_json::to_value(info).unwrap())),
+// Identitaet kommt aus auth_middleware: deckt Config-Keys, Sessions und Nutzer-Keys ab.
+async fn auth_me(State(state): State<AppState>, caller: Caller) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !state.auth_enabled() {
+        // Ohne Auth ist jeder lokal Admin; GUI braucht dann keinen Login.
+        return Ok(Json(json!({ "name": "lokal", "role": "admin", "auth_enabled": false })));
+    }
+    match caller {
+        Some(axum::Extension(info)) => Ok(Json(serde_json::to_value(info).unwrap())),
         None => Err(StatusCode::UNAUTHORIZED),
     }
 }
 
-async fn build_tool_registry(state: &AppState) -> b3nbox_core::agent::ToolRegistry {
+/// `with_mcp = false` fuer Nicht-Admins: MCP-Tools (Dateisystem, Shell usw.)
+/// bleiben Admins vorbehalten.
+async fn build_tool_registry(state: &AppState, with_mcp: bool) -> b3nbox_core::agent::ToolRegistry {
     use b3nbox_core::agent::{ToolHandler, ToolRegistry, ToolSpec};
     use std::sync::Arc;
 
     let mut tools = ToolRegistry::new();
 
-    for (server, mcp_tools) in state.mcp.list_tools() {
+    let mcp_servers = if with_mcp { state.mcp.list_tools() } else { Vec::new() };
+    for (server, mcp_tools) in mcp_servers {
         for tool in mcp_tools {
             let server_name = server.clone();
             let tool_name = tool.name.clone();
@@ -796,7 +891,7 @@ struct AgentRunBody {
     max_iterations: Option<u32>,
 }
 
-async fn agent_run(State(state): State<AppState>, Json(body): Json<AgentRunBody>) -> Json<serde_json::Value> {
+async fn agent_run(State(state): State<AppState>, caller: Caller, Json(body): Json<AgentRunBody>) -> Json<serde_json::Value> {
     let check = state.permissions.check("agent", None);
     if !check.allowed {
         return Json(json!({ "error": "Verweigert durch Permission-System", "check": check }));
@@ -806,7 +901,9 @@ async fn agent_run(State(state): State<AppState>, Json(body): Json<AgentRunBody>
         max_iterations: body.max_iterations.unwrap_or(8),
         ..Default::default()
     };
-    let tools = build_tool_registry(&state).await;
+    // Ohne Auth (caller None) gilt wie ueberall: lokal Admin.
+    let is_admin = caller.as_ref().is_none_or(|axum::Extension(i)| i.is_admin());
+    let tools = build_tool_registry(&state, is_admin).await;
     match state.agent.run(&body.task, &tools, &config).await {
         Ok(run) => {
             if run.status == "blocked" {
@@ -906,6 +1003,9 @@ async fn mcp_add_server(State(state): State<AppState>, Json(body): Json<McpAddBo
     {
         return Json(json!({ "error": "Name darf nur Buchstaben, Ziffern, '-' und '_' enthalten" }));
     }
+    if let Err(e) = validate_mcp_command(&body.command) {
+        return Json(json!({ "error": e }));
+    }
     let cfg = b3nbox_core::mcp::McpServerConfig {
         command: body.command.clone(),
         args: body.args.clone(),
@@ -913,6 +1013,11 @@ async fn mcp_add_server(State(state): State<AppState>, Json(body): Json<McpAddBo
     if let Err(e) = state.mcp.register(&body.name, &cfg) {
         return Json(json!({ "error": format!("Start fehlgeschlagen: {e}") }));
     }
+    tracing::warn!(
+        // args nicht loggen: koennen Secrets enthalten
+        "MCP-Server hinzugefuegt: name='{}' command='{}' ({} args)",
+        body.name, body.command, body.args.len()
+    );
     let _lock = MCP_STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut store = mcp_store_load();
     store.insert(body.name.clone(), cfg);
@@ -927,6 +1032,25 @@ async fn mcp_add_server(State(state): State<AppState>, Json(body): Json<McpAddBo
         .map(|(_, t)| t)
         .unwrap_or_default();
     Json(json!({ "status": "ok", "name": body.name, "tools": tools }))
+}
+
+const SHELL_INTERPRETERS: &[&str] = &[
+    "sh", "bash", "zsh", "dash", "ksh", "fish", "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe",
+];
+
+/// Erlaubt nur bare Programmnamen (z. B. "npx", "uvx") oder existierende
+/// absolute Pfade; Shell-Interpreter sind als Kommando verboten.
+fn validate_mcp_command(command: &str) -> Result<(), String> {
+    let path = std::path::Path::new(command);
+    let has_separator = command.contains('/') || command.contains('\\');
+    if has_separator && !(path.is_absolute() && path.is_file()) {
+        return Err("Kommando muss ein Programmname oder ein existierender absoluter Pfad sein".into());
+    }
+    let base = path.file_name().and_then(|n| n.to_str()).unwrap_or(command).to_ascii_lowercase();
+    if SHELL_INTERPRETERS.contains(&base.as_str()) {
+        return Err(format!("Shell-Interpreter '{base}' ist als MCP-Kommando nicht erlaubt"));
+    }
+    Ok(())
 }
 
 async fn mcp_remove_server(State(state): State<AppState>, Path(name): Path<String>) -> Json<serde_json::Value> {
@@ -1057,5 +1181,306 @@ async fn run_task(State(state): State<AppState>, Path(id): Path<String>) -> Json
                 Err(e) => Json(json!({ "status": "failed", "error": e.to_string() })),
             }
         }
+    }
+}
+
+// --- Nutzer-Verwaltung (PC-Benutzer, admin-verwaltet via Web-GUI) ---
+
+async fn list_users(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let Some(users) = &state.users else {
+        return Json(json!({ "error": "Nutzer-Verwaltung nicht aktiviert" }));
+    };
+    Json(json!({ "users": users.list() }))
+}
+
+#[derive(Deserialize)]
+struct UserBody {
+    name: String,
+    #[serde(default = "default_user_role")]
+    role: String,
+}
+
+fn default_user_role() -> String {
+    "user".into()
+}
+
+async fn activate_user(State(state): State<AppState>, Json(body): Json<UserBody>) -> Json<serde_json::Value> {
+    let Some(users) = &state.users else {
+        return Json(json!({ "error": "Nutzer-Verwaltung nicht aktiviert" }));
+    };
+    // Erstes Zeichen alphanumerisch: blockiert "", "." und ".."
+    if body.name.len() > 64 || !body.name.starts_with(|c: char| c.is_ascii_alphanumeric()) {
+        return Json(json!({ "error": "Name muss 1-64 Zeichen lang sein und mit Buchstabe oder Ziffer beginnen" }));
+    }
+    if !body
+        .name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+    {
+        return Json(json!({ "error": "Name darf nur Buchstaben, Ziffern, '-', '_' und '.' enthalten" }));
+    }
+    if body.role != "admin" && body.role != "user" {
+        return Json(json!({ "error": "Rolle muss 'admin' oder 'user' sein" }));
+    }
+    if state.auth.has_key_name(&body.name) {
+        return Json(json!({ "error": format!("Name '{}' ist schon als Config-Key vergeben", body.name) }));
+    }
+    match users.activate(&body.name, &body.role) {
+        Ok(key) => {
+            // Rollenwechsel/neuer Key: alte Sessions duerfen nicht weiterleben.
+            state.auth.revoke_sessions(&body.name);
+            Json(json!({ "status": "ok", "name": body.name, "role": body.role, "key": key, "note": "Key NUR JETZT sichtbar - sicher speichern!" }))
+        }
+        Err(e) => Json(json!({ "error": e })),
+    }
+}
+
+async fn deactivate_user(State(state): State<AppState>, caller: Caller, Path(name): Path<String>) -> Json<serde_json::Value> {
+    let Some(users) = &state.users else {
+        return Json(json!({ "error": "Nutzer-Verwaltung nicht aktiviert" }));
+    };
+    if caller.is_some_and(|axum::Extension(i)| i.name == name) {
+        return Json(json!({ "error": "Eigenes Konto kann nicht deaktiviert werden" }));
+    }
+    match users.deactivate(&name) {
+        Ok(true) => {
+            state.auth.revoke_sessions(&name);
+            Json(json!({ "status": "ok", "deactivated": name }))
+        }
+        Ok(false) => Json(json!({ "error": format!("Nutzer '{name}' nicht gefunden") })),
+        Err(e) => Json(json!({ "error": e })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! HTTP-Tests der Auth-Middleware: Rollen, Nutzer-Keys, Session-Isolation.
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use b3nbox_core::auth::{hash_key_salted, ApiKeyEntry, AuthConfig};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    const ADMIN_KEY: &str = "bxk-admin-test";
+
+    fn app() -> (axum::Router, AppState) {
+        let auth = b3nbox_core::auth::Auth::new(&AuthConfig {
+            enabled: true,
+            session_ttl_secs: 3600,
+            keys: vec![ApiKeyEntry {
+                name: "admin".into(),
+                role: "admin".into(),
+                key_hash: hash_key_salted(ADMIN_KEY),
+            }],
+        })
+        .unwrap();
+        let router = Arc::new(b3nbox_core::router::Router::new(HashMap::new(), HashMap::new()));
+        let state = AppState::new(
+            router,
+            crate::state::Components {
+                memory: None,
+                permissions: Arc::new(b3nbox_core::permissions::Permissions::new(&Default::default())),
+                mcp: Arc::new(b3nbox_core::mcp::McpRegistry::new()),
+                scripts: Arc::new(b3nbox_core::scripts::ScriptRunner::new(vec![], true)),
+                sessions: Some(Arc::new(b3nbox_core::sessions::SessionStore::open(":memory:").unwrap())),
+                audit: None,
+                guard: Arc::new(b3nbox_core::guard::Guard::new(Default::default())),
+                auth: Arc::new(auth),
+                rate_limiter: Arc::new(b3nbox_core::ratelimit::RateLimiter::new(Default::default())),
+                users: Some(Arc::new(b3nbox_core::users::UserStore::open(":memory:").unwrap())),
+            },
+        );
+        let app = routes()
+            .layer(axum::middleware::from_fn_with_state(state.clone(), auth_middleware))
+            .with_state(state.clone());
+        (app, state)
+    }
+
+    async fn call(app: &axum::Router, method: &str, path: &str, token: Option<&str>, body: Option<serde_json::Value>) -> (StatusCode, serde_json::Value) {
+        let mut req = Request::builder().method(method).uri(path);
+        if let Some(t) = token {
+            req = req.header("Authorization", format!("Bearer {t}"));
+        }
+        let req = match body {
+            Some(b) => req.header("Content-Type", "application/json").body(Body::from(b.to_string())),
+            None => req.body(Body::empty()),
+        }
+        .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+    }
+
+    #[tokio::test]
+    async fn missing_or_wrong_token_is_rejected() {
+        let (app, _) = app();
+        assert_eq!(call(&app, "GET", "/v1/models", None, None).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(call(&app, "GET", "/v1/models", Some("bxk-falsch"), None).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(call(&app, "GET", "/health", None, None).await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn user_role_cannot_use_admin_paths() {
+        let (app, state) = app();
+        let anna = state.users.as_ref().unwrap().activate("anna", "user").unwrap();
+        assert_eq!(call(&app, "GET", "/v1/users", Some(&anna), None).await.0, StatusCode::FORBIDDEN);
+        let body = json!({ "name": "x", "role": "admin" });
+        assert_eq!(call(&app, "POST", "/v1/users", Some(&anna), Some(body)).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(&app, "POST", "/v1/scripts/x/run", Some(&anna), Some(json!({}))).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(&app, "GET", "/v1/users", Some(ADMIN_KEY), None).await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn user_key_login_me_and_deactivate_revokes() {
+        let (app, _) = app();
+        let (_, r) = call(&app, "POST", "/v1/users", Some(ADMIN_KEY), Some(json!({ "name": "anna", "role": "user" }))).await;
+        let key = r["key"].as_str().unwrap().to_string();
+
+        // Login-Seite akzeptiert Nutzer-Key; /me kennt Session und Key direkt
+        let (status, r) = call(&app, "POST", "/v1/auth/login", None, Some(json!({ "key": key }))).await;
+        assert_eq!(status, StatusCode::OK);
+        let session = r["token"].as_str().unwrap().to_string();
+        assert_eq!(call(&app, "GET", "/v1/auth/me", Some(&session), None).await.1["name"], "anna");
+        assert_eq!(call(&app, "GET", "/v1/auth/me", Some(&key), None).await.1["name"], "anna");
+
+        // Deaktivieren sperrt Key und laufende Session sofort
+        call(&app, "DELETE", "/v1/users/anna", Some(ADMIN_KEY), None).await;
+        assert_eq!(call(&app, "GET", "/v1/auth/me", Some(&session), None).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(call(&app, "GET", "/v1/auth/me", Some(&key), None).await.0, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn config_key_name_cannot_be_activated() {
+        let (app, _) = app();
+        let (_, r) = call(&app, "POST", "/v1/users", Some(ADMIN_KEY), Some(json!({ "name": "admin", "role": "user" }))).await;
+        assert!(r["error"].as_str().unwrap().contains("Config-Key"));
+    }
+
+    #[tokio::test]
+    async fn sessions_are_private_per_user() {
+        let (app, state) = app();
+        let users = state.users.as_ref().unwrap();
+        let anna = users.activate("anna", "user").unwrap();
+        let bob = users.activate("bob", "user").unwrap();
+
+        let (_, s) = call(&app, "POST", "/v1/sessions", Some(&anna), Some(json!({ "name": "Annas Chat" }))).await;
+        let id = s["id"].as_str().unwrap().to_string();
+        let path = format!("/v1/sessions/{id}");
+
+        // Bob sieht und loescht Annas Session nicht
+        assert_eq!(call(&app, "GET", "/v1/sessions", Some(&bob), None).await.1["sessions"], json!([]));
+        assert_eq!(call(&app, "GET", &path, Some(&bob), None).await.1["error"], SESSION_NOT_FOUND);
+        let chat = json!({ "message": "hallo" });
+        assert_eq!(call(&app, "POST", &format!("{path}/chat"), Some(&bob), Some(chat)).await.1["error"], SESSION_NOT_FOUND);
+        assert_eq!(call(&app, "DELETE", &path, Some(&bob), None).await.1["status"], "not-found");
+
+        // Anna und Admin sehen sie
+        assert_eq!(call(&app, "GET", "/v1/sessions", Some(&anna), None).await.1["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(call(&app, "GET", "/v1/sessions", Some(ADMIN_KEY), None).await.1["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(call(&app, "GET", &path, Some(ADMIN_KEY), None).await.1["id"], id.as_str());
+    }
+
+    async fn login_from(app: &axum::Router, ip: [u8; 4], key: &str) -> StatusCode {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/v1/auth/login")
+            .header("Content-Type", "application/json")
+            .body(Body::from(json!({ "key": key }).to_string()))
+            .unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(SocketAddr::from((ip, 4000))));
+        app.clone().oneshot(req).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn user_role_gets_403_on_admin_only_reads() {
+        let (app, state) = app();
+        let anna = state.users.as_ref().unwrap().activate("anna", "user").unwrap();
+        for path in ["/v1/audit", "/v1/memory?q=x", "/v1/memory/recent", "/v1/tasks", "/v1/guard/blocked"] {
+            assert_eq!(call(&app, "GET", path, Some(&anna), None).await.0, StatusCode::FORBIDDEN, "{path}");
+        }
+        assert_eq!(call(&app, "GET", "/v1/models", Some(&anna), None).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "GET", "/v1/audit", Some(ADMIN_KEY), None).await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn invalid_user_names_rejected() {
+        let (app, _) = app();
+        let long = "a".repeat(65);
+        for name in ["", ".", "..", "-x", long.as_str()] {
+            let (_, r) = call(&app, "POST", "/v1/users", Some(ADMIN_KEY), Some(json!({ "name": name }))).await;
+            assert!(r["error"].is_string(), "Name '{name}' muss abgelehnt werden");
+        }
+    }
+
+    #[tokio::test]
+    async fn role_change_revokes_session() {
+        let (app, _) = app();
+        let (_, r) = call(&app, "POST", "/v1/users", Some(ADMIN_KEY), Some(json!({ "name": "anna", "role": "user" }))).await;
+        let key = r["key"].as_str().unwrap().to_string();
+        let (_, r) = call(&app, "POST", "/v1/auth/login", None, Some(json!({ "key": key }))).await;
+        assert_eq!(r["name"], "anna");
+        let session = r["token"].as_str().unwrap().to_string();
+        assert_eq!(call(&app, "GET", "/v1/auth/me", Some(&session), None).await.0, StatusCode::OK);
+
+        call(&app, "POST", "/v1/users", Some(ADMIN_KEY), Some(json!({ "name": "anna", "role": "admin" }))).await;
+        assert_eq!(call(&app, "GET", "/v1/auth/me", Some(&session), None).await.0, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn admin_cannot_deactivate_self() {
+        let (app, state) = app();
+        let root = state.users.as_ref().unwrap().activate("root", "admin").unwrap();
+        let (_, r) = call(&app, "DELETE", "/v1/users/root", Some(&root), None).await;
+        assert!(r["error"].is_string());
+        assert_eq!(call(&app, "GET", "/v1/auth/me", Some(&root), None).await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn security_headers_present() {
+        let (app, _) = app();
+        let req = Request::builder().uri("/health").body(Body::empty()).unwrap();
+        let resp = harden(app.clone(), false).oneshot(req).await.unwrap();
+        let h = resp.headers();
+        assert!(h["content-security-policy"].to_str().unwrap().contains("frame-ancestors 'none'"));
+        assert_eq!(h["x-frame-options"], "DENY");
+        assert_eq!(h["x-content-type-options"], "nosniff");
+        assert_eq!(h["referrer-policy"], "no-referrer");
+        assert!(h.get("strict-transport-security").is_none());
+
+        let req = Request::builder().uri("/health").body(Body::empty()).unwrap();
+        let resp = harden(app, true).oneshot(req).await.unwrap();
+        assert!(resp.headers().contains_key("strict-transport-security"));
+    }
+
+    #[tokio::test]
+    async fn login_ip_limiter_returns_429() {
+        let (app, _) = app();
+        for _ in 0..b3nbox_core::auth::MAX_AUTH_FAILURES {
+            assert_eq!(login_from(&app, [10, 0, 0, 1], "bxk-falsch").await, StatusCode::UNAUTHORIZED);
+        }
+        // Gesperrt - auch mit gueltigem Key; andere IP unberuehrt
+        assert_eq!(login_from(&app, [10, 0, 0, 1], ADMIN_KEY).await, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(login_from(&app, [10, 0, 0, 2], ADMIN_KEY).await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn bearer_failures_are_throttled() {
+        let (app, _) = app();
+        for _ in 0..b3nbox_core::auth::MAX_AUTH_FAILURES {
+            assert_eq!(call(&app, "GET", "/v1/models", Some("bxk-falsch"), None).await.0, StatusCode::UNAUTHORIZED);
+        }
+        assert_eq!(call(&app, "GET", "/v1/models", Some(ADMIN_KEY), None).await.0, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[test]
+    fn mcp_command_validation() {
+        assert!(validate_mcp_command("npx").is_ok());
+        assert!(validate_mcp_command("bash").is_err());
+        assert!(validate_mcp_command("/bin/sh").is_err());
+        assert!(validate_mcp_command("./evil").is_err());
+        assert!(validate_mcp_command("/nicht/vorhanden").is_err());
     }
 }
