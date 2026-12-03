@@ -1,27 +1,16 @@
-import { useEffect, useState } from "react";
 import { api } from "../api";
+import { ErrorText, Loading, useLoad } from "../useLoad";
 
 export default function Audit() {
-  const [entries, setEntries] = useState<any[]>([]);
-  const [error, setError] = useState<string | null>(null);
-
-  const load = () =>
-    api.recentAudit(30).then((r) => {
-      if (r.error) setError(r.error);
-      else setEntries(r.entries ?? []);
-    });
-
-  useEffect(() => {
-    load();
-    const timer = setInterval(load, 5000);
-    return () => clearInterval(timer);
-  }, []);
+  const { data, error, loading } = useLoad(() => api.recentAudit(30), 5000);
+  const entries: any[] = data?.entries ?? [];
 
   return (
     <section>
       <h2>Audit-Log</h2>
       <p>Jede LLM-Interaktion: Route, Backend, Modell, Dauer, Status, Prompt-Hash (keine Inhalte). Aktualisiert alle 5s.</p>
-      {error && <p style={{ color: "crimson" }}>{error}</p>}
+      <ErrorText error={error} />
+      <Loading loading={loading} />
       <table cellPadding={6} style={{ borderCollapse: "collapse" }}>
         <thead>
           <tr>
@@ -58,7 +47,7 @@ export default function Audit() {
           ))}
         </tbody>
       </table>
-      {entries.length === 0 && !error && <p>Keine Einträge.</p>}
+      {entries.length === 0 && !error && !loading && <p>Keine Einträge.</p>}
     </section>
   );
 }

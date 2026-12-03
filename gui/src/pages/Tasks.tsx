@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { api } from "../api";
+import { ErrorText, Loading, useAction, useLoad } from "../useLoad";
 
 const PRESETS = [
   { name: "Reboot-Scheduler", prompt: "Bestätige den geplanten Reboot (Wartungsfenster prüfen).", route: "scheduler" },
@@ -8,27 +9,27 @@ const PRESETS = [
 ];
 
 export default function Tasks() {
-  const [tasks, setTasks] = useState<any[]>([]);
+  const { data, error, loading, reload } = useLoad(api.listTasks);
+  const tasks: any[] = data?.tasks ?? [];
+  const action = useAction();
   const [result, setResult] = useState<string | null>(null);
 
-  const load = () => api.listTasks().then((r) => setTasks(r.tasks ?? []));
-  useEffect(() => {
-    load();
-  }, []);
-
   const addPreset = async (p: { name: string; prompt: string; route: string }) => {
-    await api.createTask({ name: p.name, prompt: p.prompt, route: p.route });
-    load();
+    await action.run(() => api.createTask({ name: p.name, prompt: p.prompt, route: p.route }));
+    reload();
   };
 
   const run = async (id: string) => {
-    const r = await api.runTask(id);
-    setResult(JSON.stringify(r, null, 2));
+    const r = await action.run(() => api.runTask(id));
+    if (r) setResult(JSON.stringify(r, null, 2));
   };
 
   return (
     <section>
       <h2>Express-Tasks</h2>
+      <ErrorText error={error} />
+      <ErrorText error={action.error} />
+      <Loading loading={loading} />
       <h3>Standard-Presets</h3>
       <div style={{ display: "flex", gap: "0.5rem" }}>
         {PRESETS.map((p) => (

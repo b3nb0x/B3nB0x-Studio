@@ -1,21 +1,14 @@
-import { useEffect, useState } from "react";
-import { api } from "../api";
+import { useState } from "react";
+import { api, errorText } from "../api";
+import { ErrorText, Loading, useLoad } from "../useLoad";
 
 type UserEntry = { name: string; role: string; active: boolean; has_key: boolean; source: string };
 
 export default function Users() {
-  const [users, setUsers] = useState<UserEntry[]>([]);
+  const { data, error, loading, reload: load } = useLoad(api.users);
+  const users: UserEntry[] = data?.users ?? [];
   const [msg, setMsg] = useState<string | null>(null);
   const [newKey, setNewKey] = useState<{ name: string; key: string } | null>(null);
-
-  const load = () =>
-    api
-      .users()
-      .then((r) => setUsers(r.users ?? []))
-      .catch((e) => setUsers([]));
-  useEffect(() => {
-    load();
-  }, []);
 
   const activate = async (name: string, role: string) => {
     try {
@@ -28,7 +21,7 @@ export default function Users() {
         setMsg(null);
       }
     } catch (e) {
-      setMsg(`Fehler: ${e}`);
+      setMsg(`Fehler: ${errorText(e)}`);
       setNewKey(null);
     }
     load();
@@ -36,10 +29,10 @@ export default function Users() {
 
   const deactivate = async (name: string) => {
     try {
-      const r = await api.deactivateUser(name);
-      setMsg(r.error ?? null);
+      await api.deactivateUser(name);
+      setMsg(null);
     } catch (e) {
-      setMsg(`Fehler: ${e}`);
+      setMsg(`Fehler: ${errorText(e)}`);
     }
     load();
   };
@@ -52,7 +45,9 @@ export default function Users() {
         <code> /home</code>). Aktivieren, Rolle setzen — der API-Key wird <strong>nur einmal</strong>{" "}
         angezeigt. Authentifizierung läuft über dieselbe Session-Prüfung wie der Admin-Key.
       </p>
-      {msg && <p><strong>{msg}</strong></p>}
+      <ErrorText error={msg} />
+      <ErrorText error={error} />
+      <Loading loading={loading} />
       {newKey && (
         <p style={{ background: "#0f172a", border: "1px solid #8b5cf6", padding: 8 }}>
           <strong>Key für {newKey.name} (NUR JETZT sichtbar):</strong>
@@ -60,7 +55,7 @@ export default function Users() {
           <code>{newKey.key}</code>
         </p>
       )}
-      {users.length === 0 && <p>Keine Nutzer-Kandidaten gefunden.</p>}
+      {users.length === 0 && !loading && !error && <p>Keine Nutzer-Kandidaten gefunden.</p>}
       {users.map((u) => (
         <div key={u.name} style={{ display: "flex", gap: "0.5rem", alignItems: "center", margin: "0.3rem 0" }}>
           <code>{u.name}</code>

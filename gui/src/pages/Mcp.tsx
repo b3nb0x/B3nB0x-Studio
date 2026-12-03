@@ -1,13 +1,17 @@
-import { useEffect, useState } from "react";
-import { api } from "../api";
+import { useState } from "react";
+import { api, errorText } from "../api";
+import { ErrorText, Loading, useLoad } from "../useLoad";
 
 type CatalogEntry = { name: string; description: string; command: string; args: string[] };
 type ServerEntry = { name: string; command: string; args: string[] };
 
-export default function Mcp() {
-  const [servers, setServers] = useState<[string, any[]][]>([]);
-  const [configured, setConfigured] = useState<ServerEntry[]>([]);
-  const [catalog, setCatalog] = useState<CatalogEntry[]>([]);
+export default function Mcp({ admin }: { admin: boolean }) {
+  const toolsL = useLoad(api.mcpTools);
+  const cfgL = useLoad(api.mcpServers);
+  const catL = useLoad(api.mcpCatalog);
+  const servers: [string, any[]][] = toolsL.data?.servers ?? [];
+  const configured: ServerEntry[] = cfgL.data?.servers ?? [];
+  const catalog: CatalogEntry[] = catL.data?.catalog ?? [];
   const [result, setResult] = useState<string | null>(null);
   const [server, setServer] = useState("");
   const [tool, setTool] = useState("");
@@ -17,28 +21,23 @@ export default function Mcp() {
   const [newArgs, setNewArgs] = useState("");
   const [msg, setMsg] = useState<string | null>(null);
 
-  const load = () =>
-    Promise.all([api.mcpTools(), api.mcpServers().catch(() => ({ servers: [] })), api.mcpCatalog().catch(() => ({ catalog: [] }))])
-      .then(([tools, cfg, cat]) => {
-        const s = tools.servers ?? [];
-        setServers(s);
-        setConfigured(cfg.servers ?? []);
-        setCatalog(cat.catalog ?? []);
-        if (s.length > 0) {
-          setServer(s[0][0]);
-          setTool(s[0][1][0]?.name ?? "");
-        }
-      });
-  useEffect(() => {
-    load();
-  }, []);
+  const load = () => {
+    toolsL.reload();
+    cfgL.reload();
+    catL.reload();
+  };
+
+  // Auswahl bleibt erhalten, solange Server/Tool nach dem Neuladen noch existieren
+  const selServer = servers.some(([n]) => n === server) ? server : (servers[0]?.[0] ?? "");
+  const serverTools: any[] = servers.find(([n]) => n === selServer)?.[1] ?? [];
+  const selTool = serverTools.some((t) => t.name === tool) ? tool : (serverTools[0]?.name ?? "");
 
   const call = async () => {
     try {
-      const r = await api.mcpCall(server, tool, JSON.parse(args));
+      const r = await api.mcpCall(selServer, selTool, JSON.parse(args));
       setResult(JSON.stringify(r, null, 2));
     } catch (e) {
-      setResult(`Fehler: ${e}`);
+      setResult(`Fehler: ${errorText(e)}`);
     }
   };
 
@@ -49,7 +48,7 @@ export default function Mcp() {
       if (r.error) setMsg(`Fehler: ${r.error}`);
       else setMsg(`MCP-Server "${name}" gestartet (${(r.tools ?? []).length} Tools)`);
     } catch (e) {
-      setMsg(`Fehler: ${e}`);
+      setMsg(`Fehler: ${errorText(e)}`);
     }
     load();
   };
@@ -68,7 +67,7 @@ export default function Mcp() {
       await api.mcpRemoveServer(name);
       setMsg(`MCP-Server "${name}" entfernt`);
     } catch (e) {
-      setMsg(`Fehler: ${e}`);
+      setMsg(`Fehler: ${errorText(e)}`);
     }
     load();
   };
@@ -79,32 +78,44 @@ export default function Mcp() {
     <section>
       <h2>MCP-Server &amp; Tools</h2>
       <p>Externe MCP-Server (Model Context Protocol, JSON-RPC über stdio) — hier verwalten, keine TOML-Datei nötig.</p>
-      {msg && <p><strong>{msg}</strong></p>}
+      {msg && (
+        <p role={msg.startsWith("Fehler") ? "alert" : "status"} className={msg.startsWith("Fehler") ? "error" : undefined}>
+          <strong>{msg}</strong>
+        </p>
+      )}
+      <ErrorText error={toolsL.error} />
+      <ErrorText error={cfgL.error} />
+      <ErrorText error={catL.error} />
+      <Loading loading={toolsL.loading || cfgL.loading || catL.loading} />
 
-      <h3>Grundauswahl (Schnellstart)</h3>
-      <div style={{ display: "flex", flexWrap: "wrap", gap: "0.5rem" }}>
-        {catalog.map((c) => (
-          <button key={c.name} disabled={activeNames.has(c.name)} title={c.description} onClick={() => addServer(c.name, c.command, c.args)}>
-            {activeNames.has(c.name) ? `✓ ${c.name}` : `+ ${c.name}`}
-          </button>
-        ))}
-      </div>
+      {admin && (
+        <>
+          <h3>Grundauswahl (Schnellstart)</h3>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: "0.5rem" }}>
+            {catalog.map((c) => (
+              <button key={c.name} disabled={activeNames.has(c.name)} title={c.description} onClick={() => addServer(c.name, c.command, c.args)}>
+                {activeNames.has(c.name) ? `✓ ${c.name}` : `+ ${c.name}`}
+              </button>
+            ))}
+          </div>
 
-      <h3>Eigener Server hinzufügen</h3>
-      <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
-        <input placeholder="Name (z.B. my-server)" value={newName} onChange={(e) => setNewName(e.target.value)} />
-        <input placeholder="Befehl (z.B. npx)" value={newCommand} onChange={(e) => setNewCommand(e.target.value)} />
-        <input placeholder="Argumente (durch Leerzeichen getrennt)" value={newArgs} onChange={(e) => setNewArgs(e.target.value)} />
-        <button onClick={addCustom}>Hinzufügen &amp; starten</button>
-      </div>
+          <h3>Eigener Server hinzufügen</h3>
+          <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
+            <input aria-label="Name" placeholder="Name (z.B. my-server)" value={newName} onChange={(e) => setNewName(e.target.value)} />
+            <input aria-label="Befehl" placeholder="Befehl (z.B. npx)" value={newCommand} onChange={(e) => setNewCommand(e.target.value)} />
+            <input aria-label="Argumente" placeholder="Argumente (durch Leerzeichen getrennt)" value={newArgs} onChange={(e) => setNewArgs(e.target.value)} />
+            <button onClick={addCustom}>Hinzufügen &amp; starten</button>
+          </div>
+        </>
+      )}
 
       <h3>Konfigurierte Server</h3>
-      {configured.length === 0 && <p>Keine MCP-Server konfiguriert — oben aus der Grundauswahl wählen.</p>}
+      {configured.length === 0 && !cfgL.loading && !cfgL.error && <p>Keine MCP-Server konfiguriert — oben aus der Grundauswahl wählen.</p>}
       {configured.map((s) => (
         <div key={s.name} style={{ display: "flex", gap: "0.5rem", alignItems: "center" }}>
           <code>{s.name}</code>
           <span style={{ opacity: 0.7 }}>{s.command} {s.args.join(" ")}</span>
-          <button onClick={() => removeServer(s.name)}>Entfernen</button>
+          {admin && <button onClick={() => removeServer(s.name)}>Entfernen</button>}
         </div>
       ))}
 
@@ -126,17 +137,17 @@ export default function Mcp() {
 
           <h3>Tool aufrufen</h3>
           <div style={{ display: "flex", gap: "0.5rem" }}>
-            <select value={server} onChange={(e) => setServer(e.target.value)}>
+            <select aria-label="Server" value={selServer} onChange={(e) => setServer(e.target.value)}>
               {servers.map(([name]) => (
                 <option key={name}>{name}</option>
               ))}
             </select>
-            <select value={tool} onChange={(e) => setTool(e.target.value)}>
-              {(servers.find(([n]) => n === server)?.[1] ?? []).map((t) => (
+            <select aria-label="Tool" value={selTool} onChange={(e) => setTool(e.target.value)}>
+              {serverTools.map((t) => (
                 <option key={t.name}>{t.name}</option>
               ))}
             </select>
-            <input style={{ flex: 1 }} value={args} onChange={(e) => setArgs(e.target.value)} />
+            <input style={{ flex: 1 }} aria-label="Argumente (JSON)" value={args} onChange={(e) => setArgs(e.target.value)} />
             <button onClick={call}>Aufrufen</button>
           </div>
           {result && <pre style={{ background: "#0f172a", padding: 8 }}>{result}</pre>}

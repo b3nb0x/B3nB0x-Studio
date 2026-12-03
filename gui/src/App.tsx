@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, clearToken } from "./api";
+import { api, ApiError, errorText } from "./api";
 import Dashboard from "./pages/Dashboard";
 import Routing from "./pages/Routing";
 import Pipeline from "./pages/Pipeline";
@@ -59,27 +59,67 @@ const HINTS: Partial<Record<Page, string>> = {
 };
 
 type Me = { name: string; role: string; auth_enabled?: boolean };
-const ADMIN_ONLY: Page[] = ["users"];
+const ADMIN_ONLY: Page[] = ["users", "audit", "guard", "tasks", "memory", "ratelimit"];
 
 export default function App() {
   const [page, setPage] = useState<Page>("dashboard");
   // undefined = wird noch geprueft, null = nicht angemeldet
   const [me, setMe] = useState<Me | null | undefined>(undefined);
+  // Fehler beim Pruefen der Session, der kein 401/403 ist (z.B. Server down)
+  const [meError, setMeError] = useState<string | null>(null);
+
+  const fetchMe = () =>
+    api
+      .me()
+      // spaete Antwort nach Abmeldung (me === null) verwerfen
+      .then((u) => setMe((cur) => (cur === null ? cur : u)))
+      .catch((e) => {
+        if (e instanceof ApiError && (e.status === 401 || e.status === 403)) setMe(null);
+        else setMeError(e instanceof ApiError && e.status === 0 ? "Server nicht erreichbar" : `Fehler: ${errorText(e)}`);
+      });
 
   useEffect(() => {
-    api.me().then(setMe).catch(() => setMe(null));
-    const onLogout = () => setMe(null);
+    fetchMe();
+    const onLogout = () => {
+      setMe(null);
+      setPage("dashboard");
+    };
     window.addEventListener("b3nbox-logout", onLogout);
     return () => window.removeEventListener("b3nbox-logout", onLogout);
   }, []);
 
-  const logout = async () => {
-    await api.logout().catch(() => {});
-    clearToken();
-    setMe(null);
+  const retry = () => {
+    setMeError(null);
+    fetchMe();
   };
 
-  if (me === undefined) return null;
+  const logout = () => {
+    api.logout().catch(() => {}); // loescht das Token sofort, Server-Antwort egal
+    setMe(null);
+    setPage("dashboard");
+  };
+
+  if (meError) {
+    return (
+      <div className="app-shell">
+        <main className="content">
+          <p role="alert" className="error">
+            {meError}
+          </p>
+          <button onClick={retry}>Erneut versuchen</button>
+        </main>
+      </div>
+    );
+  }
+  if (me === undefined) {
+    return (
+      <div className="app-shell">
+        <main className="content">
+          <p aria-live="polite">Lade…</p>
+        </main>
+      </div>
+    );
+  }
   if (me === null) {
     return (
       <div className="app-shell">
@@ -89,7 +129,9 @@ export default function App() {
       </div>
     );
   }
-  const visibleNav = nav.filter((n) => me.role === "admin" || !ADMIN_ONLY.includes(n.key));
+  const admin = me.role === "admin";
+  const visibleNav = nav.filter((n) => admin || !ADMIN_ONLY.includes(n.key));
+  const allowed = (p: Page) => admin || !ADMIN_ONLY.includes(p);
 
   return (
     <div className="app-shell">
@@ -111,6 +153,7 @@ export default function App() {
               onClick={() => setPage(n.key)}
               title={n.hint}
               className={page === n.key ? "nav-item active" : "nav-item"}
+              aria-current={page === n.key ? "page" : undefined}
             >
               {n.label}
             </button>
@@ -119,19 +162,19 @@ export default function App() {
       </aside>
       <main className="content">
         {page === "dashboard" && <Dashboard />}
-        {page === "routing" && <Routing />}
-        {page === "pipeline" && <Pipeline />}
-        {page === "tasks" && <Tasks />}
-        {page === "memory" && <Memory />}
-        {page === "permissions" && <Permissions />}
-        {page === "mcp" && <Mcp />}
+        {page === "routing" && <Routing admin={admin} />}
+        {page === "pipeline" && <Pipeline admin={admin} />}
+        {page === "tasks" && allowed(page) && <Tasks />}
+        {page === "memory" && allowed(page) && <Memory />}
+        {page === "permissions" && <Permissions admin={admin} />}
+        {page === "mcp" && <Mcp admin={admin} />}
         {page === "agent" && <Agent />}
-        {page === "scripts" && <Scripts />}
+        {page === "scripts" && <Scripts admin={admin} />}
         {page === "sessions" && <Sessions />}
-        {page === "audit" && <Audit />}
-        {page === "guard" && <Guard />}
-        {page === "ratelimit" && <RateLimit />}
-        {page === "users" && me.role === "admin" && <Users />}
+        {page === "audit" && allowed(page) && <Audit />}
+        {page === "guard" && allowed(page) && <Guard />}
+        {page === "ratelimit" && allowed(page) && <RateLimit />}
+        {page === "users" && allowed(page) && <Users />}
       </main>
       <aside className="hint-panel">
         <h3>Kurzhilfe</h3>

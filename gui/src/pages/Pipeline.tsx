@@ -1,37 +1,36 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { api } from "../api";
+import { ErrorText, Loading, useAction, useLoad } from "../useLoad";
 
 const PHASES = ["analyse", "plan", "implement", "control"];
 
-export default function Pipeline() {
+export default function Pipeline({ admin }: { admin: boolean }) {
+  const { data, error, loading, reload } = useLoad(api.listRuns);
+  const runs: any[] = data?.runs ?? [];
+  const action = useAction();
+  const [switched, setSwitched] = useState<string | null>(null);
   const [task, setTask] = useState("");
   const [run, setRun] = useState<any>(null);
-  const [runs, setRuns] = useState<any[]>([]);
   const [busy, setBusy] = useState(false);
   const [phase, setPhase] = useState("analyse");
   const [backend, setBackend] = useState("");
   const [model, setModel] = useState("");
 
-  const loadRuns = () => api.listRuns().then((r) => setRuns(r.runs ?? []));
-  useEffect(() => {
-    loadRuns();
-  }, []);
-
   const start = async () => {
     if (!task) return;
     setBusy(true);
-    try {
-      const result = await api.startRun(task);
-      setRun(result);
-    } finally {
-      setBusy(false);
-      loadRuns();
-    }
+    const result = await action.run(() => api.startRun(task));
+    if (result) setRun(result);
+    setBusy(false);
+    reload();
   };
 
   const switchModel = async () => {
     if (!backend || !model) return;
-    await api.switchPhase(phase, backend, model);
+    setSwitched(null);
+    if (await action.run(() => api.switchPhase(phase, backend, model))) {
+      setSwitched(`Phase ${phase} → ${backend} / ${model}`);
+    }
   };
 
   return (
@@ -44,6 +43,7 @@ export default function Pipeline() {
       <div style={{ display: "flex", gap: "0.5rem" }}>
         <input
           style={{ flex: 1 }}
+          aria-label="Aufgabe"
           placeholder="Aufgabe beschreiben (z.B. 'CLI-Tool für Log-Analyse in Rust')"
           value={task}
           onChange={(e) => setTask(e.target.value)}
@@ -53,17 +53,24 @@ export default function Pipeline() {
         </button>
       </div>
 
-      <h3>Phase live umschalten</h3>
-      <div style={{ display: "flex", gap: "0.5rem" }}>
-        <select value={phase} onChange={(e) => setPhase(e.target.value)}>
-          {PHASES.map((p) => (
-            <option key={p}>{p}</option>
-          ))}
-        </select>
-        <input placeholder="backend" value={backend} onChange={(e) => setBackend(e.target.value)} />
-        <input placeholder="modell" value={model} onChange={(e) => setModel(e.target.value)} />
-        <button onClick={switchModel}>Umschalten</button>
-      </div>
+      <ErrorText error={action.error} />
+
+      {admin && (
+        <>
+          <h3>Phase live umschalten</h3>
+          <div style={{ display: "flex", gap: "0.5rem" }}>
+            <select aria-label="Phase" value={phase} onChange={(e) => setPhase(e.target.value)}>
+              {PHASES.map((p) => (
+                <option key={p}>{p}</option>
+              ))}
+            </select>
+            <input aria-label="Backend" placeholder="backend" value={backend} onChange={(e) => setBackend(e.target.value)} />
+            <input aria-label="Modell" placeholder="modell" value={model} onChange={(e) => setModel(e.target.value)} />
+            <button onClick={switchModel}>Umschalten</button>
+          </div>
+          {switched && <p style={{ color: "green" }}>Umgeschaltet: {switched}</p>}
+        </>
+      )}
 
       {run && (
         <div>
@@ -81,6 +88,8 @@ export default function Pipeline() {
       )}
 
       <h3>Runs ({runs.length})</h3>
+      <ErrorText error={error} />
+      <Loading loading={loading} />
       <ul>
         {runs.map((r) => (
           <li key={r.id}>

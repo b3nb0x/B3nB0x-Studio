@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { api, setToken } from "../api";
+import { api, ApiError, errorText, setToken } from "../api";
+import { ErrorText } from "../useLoad";
 
 export default function Login({ onLogin }: { onLogin: (me: { name: string; role: string }) => void }) {
   const [key, setKey] = useState("");
@@ -13,10 +14,11 @@ export default function Login({ onLogin }: { onLogin: (me: { name: string; role:
       setToken(r.token);
       onLogin({ name: r.name, role: r.role });
     } catch (e) {
-      const msg = String(e);
-      if (msg.includes("401")) setError("Ungültiger API-Key");
-      else if (msg.includes("Failed to fetch")) setError("Server nicht erreichbar.");
-      else setError(msg);
+      const status = e instanceof ApiError ? e.status : -1;
+      if (status === 401) setError("Ungültiger API-Key");
+      else if (status === 429) setError("Zu viele Versuche, bitte kurz warten");
+      else if (status === 0) setError("Server nicht erreichbar.");
+      else setError(errorText(e));
     }
   };
 
@@ -29,7 +31,13 @@ export default function Login({ onLogin }: { onLogin: (me: { name: string; role:
         Gib deinen API-Key ein (<code>bxk-…</code> vom Admin-Setup oder <code>bxu-…</code> aus der
         Nutzer-Verwaltung). Der Browser speichert nur das Session-Token, der Server nur den Hash.
       </p>
-      <div style={{ display: "flex", gap: "0.5rem" }}>
+      <form
+        style={{ display: "flex", gap: "0.5rem" }}
+        onSubmit={(e) => {
+          e.preventDefault();
+          login();
+        }}
+      >
         <input
           style={{ flex: 1 }}
           type="password"
@@ -37,12 +45,12 @@ export default function Login({ onLogin }: { onLogin: (me: { name: string; role:
           placeholder="API-Key"
           autoFocus
           value={key}
+          autoComplete="current-password"
           onChange={(e) => setKey(e.target.value)}
-          onKeyDown={(e) => e.key === "Enter" && login()}
         />
-        <button onClick={login}>Anmelden</button>
-      </div>
-      {error && <p role="alert" style={{ color: "crimson" }}>{error}</p>}
+        <button type="submit">Anmelden</button>
+      </form>
+      <ErrorText error={error} />
     </section>
   );
 }
