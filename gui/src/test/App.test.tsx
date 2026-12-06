@@ -135,6 +135,24 @@ describe("App", () => {
     expect(screen.queryByText(/b3n · admin/)).not.toBeInTheDocument();
   });
 
+  it.each([
+    ["Serverfehler", () => ({ status: 500, body: { error: "kaputt" } })],
+    ["Netzwerkfehler", () => {
+      throw new TypeError("Failed to fetch");
+    }],
+  ])("Abmelden bei %s loescht trotzdem das Token", async (_name, antwort) => {
+    setToken("t");
+    mockServer({
+      ...leer,
+      "GET /v1/auth/me": { body: { name: "b3n", role: "admin", auth_enabled: true } },
+      "POST /v1/auth/logout": antwort as never,
+    });
+    render(<App />);
+    await userEvent.click(await screen.findByRole("button", { name: "Abmelden" }));
+    expect(await screen.findByLabelText("API-Key")).toBeInTheDocument();
+    expect(getToken()).toBeNull();
+  });
+
   it("Abmelden loescht das Token", async () => {
     setToken("t");
     mockServer({

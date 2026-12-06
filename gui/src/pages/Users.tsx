@@ -13,11 +13,12 @@ export default function Users() {
   const activate = async (name: string, role: string) => {
     try {
       const r = await api.activateUser(name, role);
-      if (r.error) {
-        setMsg(r.error);
+      if (typeof r?.key !== "string" || !r.key) {
+        // nie "undefined" als Key anzeigen
+        setMsg("Ungültige Antwort vom Server: kein Key erhalten.");
         setNewKey(null);
       } else {
-        setNewKey({ name: r.name, key: r.key });
+        setNewKey({ name: r.name ?? name, key: r.key });
         setMsg(null);
       }
     } catch (e) {
@@ -31,6 +32,7 @@ export default function Users() {
     try {
       await api.deactivateUser(name);
       setMsg(null);
+      setNewKey((k) => (k?.name === name ? null : k)); // Key eines deaktivierten Kontos nicht weiter zeigen
     } catch (e) {
       setMsg(`Fehler: ${errorText(e)}`);
     }

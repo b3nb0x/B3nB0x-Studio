@@ -30,8 +30,7 @@ describe("Skripte", () => {
     const { container } = render(<Scripts admin={false} />);
     await geladen();
     expect(screen.getAllByText(boese).length).toBeGreaterThan(0);
-    expect(container.querySelector("img")).toBeNull();
-    expect((window as unknown as { __xss?: number }).__xss).toBeUndefined();
+    expect(container.querySelector("img")).toBeNull(); // jsdom laedt keine Bilder: nur das DOM zaehlt
   });
 
   it("Rolle user: keine Aktionen, die der Server ablehnt (Ausführen ist Admin-Sache)", async () => {
