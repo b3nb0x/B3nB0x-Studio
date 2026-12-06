@@ -1,6 +1,7 @@
 name: CI
 
-# Bei jedem Push und Pull-Request: Rust-Tests und Lint, Installer mit shellcheck.
+# Bei jedem Push und Pull-Request: Rust-Tests, Python-Tests, GUI-Tests (Vitest), Lint,
+# Installer mit shellcheck.
 on:
   push:
   pull_request:
@@ -35,3 +36,19 @@ jobs:
           python-version: "3.12"
       - run: pip install -e "./python[dev]"
       - run: python -m pytest -q python/tests
+  gui:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: gui
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - run: npm ci
+      - run: npm test
+      - run: npm run lint
+      - run: npm run build

@@ -19,6 +19,12 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - run: cargo test --workspace
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: GUI-Tests (Vitest)
+        working-directory: gui
+        run: npm ci && npm test
 
   build:
     needs: test
