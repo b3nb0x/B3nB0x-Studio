@@ -80,10 +80,14 @@ impl OpenAiCompatible {
         if !status.is_success() {
             return Err(BackendError::Api(self.name.clone(), body.to_string()));
         }
-        let content = body["choices"][0]["message"]["content"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string();
+        // Fehlt das Feld, ist das kein "leerer Erfolg" (falsches Format, Proxy-Fehlerseite …)
+        let Some(content) = body["choices"][0]["message"]["content"].as_str() else {
+            return Err(BackendError::Api(
+                self.name.clone(),
+                format!("unerwartete Antwort ohne choices[0].message.content: {}", truncate(&body.to_string(), 300)),
+            ));
+        };
+        let content = content.to_string();
         Ok(ChatResponse {
             backend: self.name.clone(),
             model: model.to_string(),
@@ -418,4 +422,15 @@ impl LlmBackend for NativeAdapter {
     async fn health(&self) -> Result<bool, BackendError> {
         Ok(self.model_path.is_some())
     }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &s[..end])
 }

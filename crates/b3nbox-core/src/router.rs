@@ -68,7 +68,7 @@ impl Router {
                     Ok(resp) => ("ok", resp.content.clone(), resp.duration_ms),
                     Err(e) => ("error", e.to_string(), start.elapsed().as_millis() as u64),
                 };
-                let _ = audit.log(crate::audit::AuditRecord {
+                if let Err(e) = audit.log(crate::audit::AuditRecord {
                     route: route_key,
                     backend: &target.backend,
                     model: &target.model,
@@ -76,7 +76,9 @@ impl Router {
                     status,
                     prompt: &prompt,
                     response: &response,
-                });
+                }) {
+                    tracing::warn!("Audit-Eintrag nicht geschrieben: {e}");
+                }
             }
             return result;
         }

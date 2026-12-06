@@ -67,8 +67,9 @@ impl ScriptRunner {
     }
 
     fn is_path_allowed(&self, command: &str) -> bool {
+        // Leere Liste = nichts erlaubt (frueher: alles). Fail closed.
         if self.allowed_dirs.is_empty() {
-            return true;
+            return false;
         }
         // Kanonisieren, sonst matcht "scripts" auch "scripts-evil/…" und
         // "scripts/../bin". Nicht existierende Commands: Parent kanonisieren
@@ -264,15 +265,30 @@ impl Scheduler {
 
 #[cfg(test)]
 mod tests {
+    /// Audit: leere allowed_dirs hiess "alles erlaubt"
+    #[test]
+    fn empty_allowed_dirs_allows_nothing() {
+        let r = super::ScriptRunner::new(vec![], true);
+        assert!(!r.is_path_allowed("/bin/sh"));
+    }
+
+    /// Audit: ein [scripts]-Abschnitt ohne Felder schaltete die Freigabe ab
+    #[test]
+    fn scripts_section_without_fields_keeps_safe_defaults() {
+        let c: crate::config::ScriptsConfig = toml::from_str("").unwrap();
+        assert!(c.require_approval);
+        assert_eq!(c.allowed_dirs, vec!["scripts".to_string()]);
+    }
+
     use super::*;
 
     #[tokio::test]
     async fn register_and_run_script() {
-        let runner = ScriptRunner::new(vec![], false);
+        let runner = ScriptRunner::new(vec!["/".into()], false);
         runner
             .register(ScriptSpec {
                 name: "hello".into(),
-                command: "echo".into(),
+                command: "/bin/echo".into(),
                 args: vec!["hallo-welt".into()],
                 description: "Echo-Test".into(),
                 timeout_secs: 30,
@@ -332,11 +348,11 @@ mod tests {
 
     #[tokio::test]
     async fn timeout_kills_process() {
-        let runner = ScriptRunner::new(vec![], false);
+        let runner = ScriptRunner::new(vec!["/".into()], false);
         runner
             .register(ScriptSpec {
                 name: "sleep".into(),
-                command: "sleep".into(),
+                command: "/bin/sleep".into(),
                 args: vec!["30".into()],
                 description: String::new(),
                 timeout_secs: 1,
@@ -360,11 +376,11 @@ mod tests {
 
     #[tokio::test]
     async fn approval_gate() {
-        let runner = ScriptRunner::new(vec![], true);
+        let runner = ScriptRunner::new(vec!["/".into()], true);
         runner
             .register(ScriptSpec {
                 name: "reboot".into(),
-                command: "echo".into(),
+                command: "/bin/echo".into(),
                 args: vec![],
                 description: String::new(),
                 timeout_secs: 30,
@@ -379,11 +395,11 @@ mod tests {
 
     #[tokio::test]
     async fn script_timeout_returns_timeout_status() {
-        let runner = ScriptRunner::new(vec![], false);
+        let runner = ScriptRunner::new(vec!["/".into()], false);
         runner
             .register(ScriptSpec {
                 name: "slow".into(),
-                command: "sleep".into(),
+                command: "/bin/sleep".into(),
                 args: vec!["10".into()],
                 description: String::new(),
                 timeout_secs: 1,
@@ -397,11 +413,11 @@ mod tests {
 
     #[tokio::test]
     async fn scheduler_tick_executes_due_entries() {
-        let runner = Arc::new(ScriptRunner::new(vec![], false));
+        let runner = Arc::new(ScriptRunner::new(vec!["/".into()], false));
         runner
             .register(ScriptSpec {
                 name: "tick".into(),
-                command: "echo".into(),
+                command: "/bin/echo".into(),
                 args: vec!["scheduled".into()],
                 description: String::new(),
                 timeout_secs: 30,

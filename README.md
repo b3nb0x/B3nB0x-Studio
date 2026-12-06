@@ -118,6 +118,13 @@ Standardmäßig ist alles nur lokal erreichbar (sicher). Für Zugriff von deinem
   Standardwerten, also ohne deine Rechte- und Skript-Einstellungen).
 - Der Installer prüft die SHA-256-Prüfsumme des Release-Archivs vor dem Entpacken; die
   Herkunft lässt sich mit `gh attestation verify <datei> -R b3nb0x/B3nB0x-Studio` prüfen.
+- `[scripts] allowed_dirs = []` heißt jetzt **nichts erlaubt** (vorher: alles). Fehlen die
+  Felder, gelten `["scripts"]` und `require_approval = true`.
+- Agenten-Läufe: `max_iterations` höchstens 16. Die Rolle `user` sieht bei MCP-Servern und
+  Skripten keine Argumente mehr (dort können Secrets stehen).
+- MCP-Server, die 60 s nicht antworten, werden beendet (`B3NBOX_MCP_TIMEOUT_SECS`).
+- Hinter nginx zählt für die Sperre nach Fehlversuchen `X-Real-IP` (nur von 127.0.0.1); ein
+  gültiger Key kommt auch dann durch, wenn andere vorher falsche Keys probiert haben.
 
 ---
 

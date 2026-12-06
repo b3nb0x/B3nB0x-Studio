@@ -71,17 +71,27 @@ fn default_sessions_enabled() -> bool {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScriptsConfig {
-    #[serde(default)]
+    // Feld-Defaults wie Default: ein [scripts]-Abschnitt ohne diese Felder schaltete frueher
+    // die Freigabe ab und erlaubte alle Verzeichnisse
+    #[serde(default = "default_script_dirs")]
     pub allowed_dirs: Vec<String>,
-    #[serde(default)]
+    #[serde(default = "default_require_approval")]
     pub require_approval: bool,
+}
+
+fn default_script_dirs() -> Vec<String> {
+    vec!["scripts".into()]
+}
+
+fn default_require_approval() -> bool {
+    true
 }
 
 impl Default for ScriptsConfig {
     fn default() -> Self {
         Self {
-            allowed_dirs: vec!["scripts".into()],
-            require_approval: true,
+            allowed_dirs: default_script_dirs(),
+            require_approval: default_require_approval(),
         }
     }
 }

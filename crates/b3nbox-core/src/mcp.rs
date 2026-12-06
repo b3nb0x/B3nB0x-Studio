@@ -3,7 +3,16 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Hoechstens so lange auf eine Antwort warten; danach wird der MCP-Server beendet.
+/// B3NBOX_MCP_TIMEOUT_SECS ueberschreibt (Standard 60 s).
+fn default_timeout() -> Duration {
+    let secs = std::env::var("B3NBOX_MCP_TIMEOUT_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
+    Duration::from_secs(secs)
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum McpError {
@@ -15,6 +24,8 @@ pub enum McpError {
     Io(#[from] std::io::Error),
     #[error("MCP-Server '{0}' hat stdout geschlossen (EOF) und wurde beendet")]
     Dead(String),
+    #[error("MCP-Server '{0}' antwortet nicht (Timeout) und wurde beendet")]
+    Timeout(String),
     #[error("Ungültige Antwort (id mismatch)")]
     IdMismatch,
 }
@@ -64,15 +75,42 @@ fn resolve_command(command: &str) -> String {
 struct McpProcess {
     child: Child,
     stdin: ChildStdin,
-    /// dauerhaft hier: frueher wurde stdout pro Anfrage herausgenommen und bei einer
-    /// Fehlerantwort/EOF nicht zurueckgelegt -> naechster Aufruf panickte
-    stdout: BufReader<ChildStdout>,
+    /// Zeilen von stdout aus einem Lese-Thread: so laesst sich mit Timeout warten (ein
+    /// blockierendes read_line hielt sonst Mutex und Tokio-Worker unbegrenzt fest)
+    lines: Receiver<std::io::Result<String>>,
+}
+
+fn spawn_reader(stdout: ChildStdout) -> Receiver<std::io::Result<String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("mcp-stdout".into())
+        .spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break, // EOF: Kanal schliesst sich
+                    Ok(_) => {
+                        if tx.send(Ok(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        break;
+                    }
+                }
+            }
+        })
+        .expect("Lese-Thread fuer MCP");
+    rx
 }
 
 pub struct McpClient {
     name: String,
     process: Mutex<Option<McpProcess>>,
     next_id: AtomicU64,
+    timeout: Duration,
 }
 
 /// Grundauswahl: haeufig genutzte MCP-Server fuer den Schnellstart.
@@ -107,7 +145,13 @@ impl McpClient {
             name: name.to_string(),
             process: Mutex::new(None),
             next_id: AtomicU64::new(1),
+            timeout: default_timeout(),
         }
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 
     pub fn name(&self) -> &str {
@@ -139,7 +183,7 @@ impl McpClient {
             let _ = child.wait();
             return Err(McpError::Server(self.name.clone(), "stdin/stdout nicht verfügbar".into()));
         };
-        *guard = Some(McpProcess { child, stdin, stdout: BufReader::new(stdout) });
+        *guard = Some(McpProcess { child, stdin, lines: spawn_reader(stdout) });
         drop(guard);
 
         self.request(
@@ -195,8 +239,8 @@ impl McpClient {
         let proc = guard
             .as_mut()
             .ok_or_else(|| McpError::NotRunning(self.name.clone()))?;
-        let result = Self::exchange(&self.name, proc, id, &message);
-        if matches!(result, Err(McpError::Io(_)) | Err(McpError::Dead(_))) {
+        let result = Self::exchange(&self.name, proc, id, &message, self.timeout);
+        if matches!(result, Err(McpError::Io(_)) | Err(McpError::Dead(_)) | Err(McpError::Timeout(_))) {
             // Prozess ist kaputt (EOF/I-O): beenden, damit der naechste Aufruf sauber
             // "laeuft nicht" meldet statt auf einem halben Zustand zu arbeiten
             if let Some(mut dead) = guard.take() {
@@ -207,16 +251,18 @@ impl McpClient {
         result
     }
 
-    fn exchange(name: &str, proc: &mut McpProcess, id: u64, message: &Value) -> Result<Value, McpError> {
+    fn exchange(name: &str, proc: &mut McpProcess, id: u64, message: &Value, timeout: Duration) -> Result<Value, McpError> {
         proc.stdin
             .write_all(format!("{message}\n").as_bytes())
             .and_then(|_| proc.stdin.flush())?;
+        let deadline = Instant::now() + timeout;
         loop {
-            let mut line = String::new();
-            let bytes_read = proc.stdout.read_line(&mut line)?;
-            if bytes_read == 0 {
-                return Err(McpError::Dead(name.to_string()));
-            }
+            let rest = deadline.saturating_duration_since(Instant::now());
+            let line = match proc.lines.recv_timeout(rest) {
+                Ok(line) => line?,
+                Err(RecvTimeoutError::Timeout) => return Err(McpError::Timeout(name.to_string())),
+                Err(RecvTimeoutError::Disconnected) => return Err(McpError::Dead(name.to_string())),
+            };
             if line.trim().is_empty() {
                 continue;
             }
@@ -303,12 +349,28 @@ impl McpRegistry {
     }
 
     pub fn list_tools(&self) -> Vec<(String, Vec<McpTool>)> {
-        self.servers
+        // Clients kopieren und die Registry-Sperre freigeben: ein langsamer Server darf nicht
+        // alle anderen Aufrufe (auch call/register) blockieren
+        let clients: Vec<(String, Arc<McpClient>)> = self
+            .servers
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .filter_map(|(name, client)| client.list_tools().ok().map(|tools| (name.clone(), tools)))
+            .map(|(n, c)| (n.clone(), c.clone()))
+            .collect();
+        clients
+            .into_iter()
+            .filter_map(|(name, client)| client.list_tools().ok().map(|tools| (name, tools)))
             .collect()
+    }
+
+    /// Fuer Tests: Server mit kurzem Timeout registrieren
+    pub fn register_with_timeout(&self, name: &str, config: &McpServerConfig, timeout: Duration) -> Result<(), McpError> {
+        let client = Arc::new(McpClient::new(name).with_timeout(timeout));
+        client.start(config)?;
+        self.servers.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string(), client);
+        self.configs.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string(), config.clone());
+        Ok(())
     }
 
     pub fn call(&self, server: &str, tool: &str, arguments: Value) -> Result<Value, McpError> {
@@ -427,6 +489,31 @@ exit 0
         let second = registry.call("eof", "x", json!({}));
         assert!(second.is_err());
         registry.unregister("eof");
+    }
+
+    /// Audit: ein haengender MCP-Server blockierte unbegrenzt (read_line ohne Timeout)
+    #[test]
+    fn hanging_server_times_out_and_is_stopped() {
+        let path = script("hang-server.sh", r#"#!/bin/sh
+while read -r line; do
+  id=$(echo "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  method=$(echo "$line" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
+  case "$method" in
+    initialize) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}";;
+    tools/call) exec sleep 29;;
+  esac
+done
+"#);
+        let registry = McpRegistry::new();
+        registry
+            .register_with_timeout("hang", &McpServerConfig { command: path, args: vec![] }, Duration::from_millis(500))
+            .unwrap();
+        let start = Instant::now();
+        let r = registry.call("hang", "x", json!({}));
+        assert!(matches!(r, Err(McpError::Timeout(_))), "{r:?}");
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(matches!(registry.call("hang", "x", json!({})), Err(McpError::NotRunning(_))));
+        registry.unregister("hang");
     }
 
     #[test]
