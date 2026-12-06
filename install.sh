@@ -105,13 +105,30 @@ install_from_release() {
     else
         wget -q "$URL" -O "$DLDIR/b3nbox-download.tar.gz" || return 1
     fi
-    tar -xzf "$DLDIR/b3nbox-download.tar.gz" -C "$DLDIR" || return 1
-    mv "$DLDIR"/b3nbox-server "$INSTALL_DIR/bin/" || return 1
-    rm -rf "$DLDIR"
+    # Pruefsumme vor dem Entpacken. Ohne .sha256 kein Release-Install (dann Quellcode-Bau).
+    # Herkunft zusaetzlich pruefbar: gh attestation verify <datei> -R ${REPO}
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL "${URL}.sha256" -o "$DLDIR/sum" || { warn "Keine Pruefsumme im Release"; rm -rf "$DLDIR"; return 1; }
+    else
+        wget -q "${URL}.sha256" -O "$DLDIR/sum" || { warn "Keine Pruefsumme im Release"; rm -rf "$DLDIR"; return 1; }
+    fi
+    expected=$(cut -d' ' -f1 "$DLDIR/sum")
+    actual=$(sha256sum "$DLDIR/b3nbox-download.tar.gz" | cut -d' ' -f1)
+    if [ -z "$expected" ] || [ "$expected" != "$actual" ]; then
+        rm -rf "$DLDIR"
+        die "Pruefsumme stimmt nicht (erwartet ${expected:-?}, erhalten $actual) - nichts installiert"
+    fi
+    say "Pruefsumme stimmt"
+    tar -xzf "$DLDIR/b3nbox-download.tar.gz" -C "$DLDIR" || { rm -rf "$DLDIR"; return 1; }
+    mv "$DLDIR"/b3nbox-server "$INSTALL_DIR/bin/" || { rm -rf "$DLDIR"; return 1; }
+    # GUI dorthin, wo der Server sie sucht (GUI_DIST = gui/dist relativ zu INSTALL_DIR);
+    # erst danach den Download-Ordner loeschen
     if [ -d "$DLDIR/gui-dist" ]; then
         rm -rf "$INSTALL_DIR/gui"
-        mv "$DLDIR/gui-dist" "$INSTALL_DIR/gui"
+        mkdir -p "$INSTALL_DIR/gui"
+        mv "$DLDIR/gui-dist" "$INSTALL_DIR/gui/dist"
     fi
+    rm -rf "$DLDIR"
     say "Release ${TAG} installiert"
     return 0
 }
@@ -131,7 +148,8 @@ install_from_source() {
         say "Baue Web-GUI..."
         (cd "$BUILD_DIR/gui" && npm install --silent && npm run build)
         rm -rf "$INSTALL_DIR/gui"
-        cp -r "$BUILD_DIR/gui/dist" "$INSTALL_DIR/gui/dist"
+        mkdir -p "$INSTALL_DIR/gui"
+        cp -R "$BUILD_DIR/gui/dist" "$INSTALL_DIR/gui/dist"
     else
         warn "Node.js nicht gefunden - Web-GUI nicht gebaut (npm install && npm run build im gui/-Ordner nachholen)"
     fi

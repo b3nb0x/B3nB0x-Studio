@@ -4,6 +4,9 @@
 [server]
 host = "127.0.0.1"   # fuer Netzwerkzugriff: "0.0.0.0"
 port = 8300
+# Schutz gegen DNS-Rebinding: Anfragen muessen per IP-Adresse oder "localhost" kommen.
+# Rufst du Studio ueber einen Namen auf (auch ueber nginx), trag ihn hier ein, sonst 421:
+# allowed_hosts = ["b3nbox.lan"]
 
 # --- HTTPS ---
 # https = true: TLS aktiv

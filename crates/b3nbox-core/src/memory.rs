@@ -99,7 +99,7 @@ impl MemoryLayer {
                 }
             })
             .collect();
-        results.sort_by(|a, b| b.similarity.partial_cmp(&a.similarity).unwrap());
+        sort_similarity_desc(&mut results, |r| r.similarity);
         results.truncate(limit as usize);
         Ok(results)
     }
@@ -149,8 +149,27 @@ fn row_to_memory(row: &rusqlite::Row<'_>) -> rusqlite::Result<Memory> {
     })
 }
 
+/// Absteigend nach Aehnlichkeit; total_cmp statt partial_cmp().unwrap(): ein NaN (z. B. aus
+/// einem Null-Vektor) darf die Suche nicht panicken lassen.
+pub(crate) fn sort_similarity_desc<T>(items: &mut [T], key: impl Fn(&T) -> f32) {
+    // NaN ans Ende (bedeutungslose Treffer nie ganz oben)
+    let k = |t: &T| {
+        let v = key(t);
+        if v.is_nan() { f32::NEG_INFINITY } else { v }
+    };
+    items.sort_by(|a, b| k(b).total_cmp(&k(a)));
+}
+
 #[cfg(test)]
 mod tests {
+    /// Audit: NaN in der Aehnlichkeit liess partial_cmp().unwrap() panicken
+    #[test]
+    fn sort_by_similarity_survives_nan() {
+        let mut v = vec![0.5_f32, f32::NAN, 0.9, 0.1];
+        super::sort_similarity_desc(&mut v, |x| *x);
+        assert_eq!(v[1], 0.5);
+    }
+
     use super::*;
 
     #[test]

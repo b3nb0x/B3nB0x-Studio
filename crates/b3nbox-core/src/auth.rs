@@ -15,7 +15,7 @@ pub struct ApiKeyEntry {
     pub key_hash: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthConfig {
     #[serde(default = "default_enabled")]
     pub enabled: bool,
@@ -27,6 +27,14 @@ pub struct AuthConfig {
 
 fn default_enabled() -> bool {
     true
+}
+
+/// Von Hand statt derive: derive(Default) ergaebe enabled=false, und ein Server ohne
+/// [auth]-Abschnitt liefe offen (jeder Aufrufer waere Admin). Fail closed.
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self { enabled: default_enabled(), session_ttl_secs: default_ttl(), keys: Vec::new() }
+    }
 }
 
 fn default_ttl() -> u64 {
@@ -262,6 +270,15 @@ pub fn generate_key() -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit: derive(Default) setzte enabled=false - fehlte [auth], lief der Server offen
+    #[test]
+    fn default_config_has_auth_enabled() {
+        let d = AuthConfig::default();
+        assert!(d.enabled);
+        assert_eq!(d.session_ttl_secs, 3600 * 12);
+        assert!(d.keys.is_empty());
+    }
 
     fn config_with_key(role: &str) -> AuthConfig {
         let (_, hash) = test_key();

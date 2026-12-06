@@ -61,8 +61,17 @@ async fn main() {
         .filter(|a| !a.starts_with("--"))
         .cloned()
         .unwrap_or_else(|| "config/b3nbox.toml".into());
+    // Kein stilles Weiterlaufen mit Standardwerten: eine kaputte Konfiguration soll nicht
+    // unbemerkt Auth, Rechte und Skript-Freigaben verlieren. Nur eine fehlende Datei
+    // startet mit sicheren Standardwerten (Auth an, nur 127.0.0.1).
+    if std::path::Path::new(&config_path).exists() {
+        if let Err(e) = Config::load(&config_path) {
+            eprintln!("FEHLER: Konfiguration '{config_path}' ist nicht lesbar: {e}");
+            std::process::exit(2);
+        }
+    }
     let config = Config::load(&config_path).unwrap_or_else(|e| {
-        tracing::warn!("Konfiguration '{config_path}' nicht ladbar ({e}) - verwende Standardwerte");
+        tracing::warn!("Konfiguration '{config_path}' fehlt ({e}) - sichere Standardwerte (Auth an, 127.0.0.1)");
         Config {
             server: b3nbox_core::config::ServerConfig {
                 host: "127.0.0.1".into(),
@@ -70,6 +79,7 @@ async fn main() {
                 https: false,
                 cert_path: None,
                 key_path: None,
+                allowed_hosts: Vec::new(),
             },
             backends: HashMap::new(),
             routing: HashMap::new(),
@@ -247,6 +257,7 @@ async fn main() {
         }
     });
 
+    let _ = api::ALLOWED_HOSTS.set(config.server.allowed_hosts.clone());
     let app = axum::Router::new()
         .merge(api::routes())
         .layer(axum::middleware::from_fn_with_state(
@@ -266,6 +277,8 @@ async fn main() {
         )
     };
     let app = api::harden(app, config.server.https);
+    // ganz aussen: auch GUI-Dateien und /health nur unter erlaubtem Host (DNS-Rebinding)
+    let app = app.layer(axum::middleware::from_fn(api::host_guard));
     // Peer-IP fuer den Login-/Token-Brute-Force-Schutz (ConnectInfo)
     let make_service = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
 

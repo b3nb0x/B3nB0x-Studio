@@ -27,6 +27,39 @@ fn too_many_attempts() -> axum::response::Response {
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
                    connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
 
+/// Erlaubte Host-Namen ausser IP-Literalen und localhost (aus [server] allowed_hosts).
+pub static ALLOWED_HOSTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// Host-Header pruefen (DNS-Rebinding): Eine fremde Webseite kann die localhost-API nur unter
+/// ihrem eigenen Domainnamen ansprechen. IP-Literale (direkt oder via Proxy) und localhost
+/// sind erlaubt, Namen nur aus der Konfiguration.
+pub fn host_allowed(host: Option<&str>, extra: &[String]) -> bool {
+    let Some(host) = host.filter(|h| !h.is_empty()) else { return false };
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((ip6, _)) => return ip6.parse::<std::net::Ipv6Addr>().is_ok(),
+            None => return false,
+        }
+    } else {
+        host.rsplit_once(':').map_or(host, |(n, port)| {
+            if port.chars().all(|c| c.is_ascii_digit()) { n } else { host }
+        })
+    };
+    let name = name.to_ascii_lowercase();
+    name == "localhost"
+        || name.parse::<std::net::Ipv4Addr>().is_ok()
+        || extra.iter().any(|e| e.eq_ignore_ascii_case(&name))
+}
+
+pub async fn host_guard(request: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    let host = request.headers().get(axum::http::header::HOST).and_then(|v| v.to_str().ok());
+    let extra = ALLOWED_HOSTS.get().map(Vec::as_slice).unwrap_or(&[]);
+    if !host_allowed(host, extra) {
+        return (StatusCode::MISDIRECTED_REQUEST, "Host nicht erlaubt (server.allowed_hosts)").into_response();
+    }
+    next.run(request).await
+}
+
 /// Security-Header und Body-Limit fuer alle Antworten (API und GUI).
 /// HSTS nur mit HTTPS, sonst wuerde der Browser HTTP-Zugriffe blockieren.
 pub fn harden(app: AxumRouter, https: bool) -> AxumRouter {
@@ -1311,6 +1344,29 @@ mod tests {
         let status = resp.status();
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+    }
+
+    /// Audit: DNS-Rebinding - eine fremde Seite erreicht 127.0.0.1 nur unter eigenem Namen
+    #[test]
+    fn host_allowlist() {
+        let extra = vec!["studio.lan".to_string()];
+        for h in ["127.0.0.1:8300", "localhost:8300", "[::1]:8300", "10.0.0.119", "studio.lan:8300", "LOCALHOST"] {
+            assert!(host_allowed(Some(h), &extra), "{h}");
+        }
+        for h in ["evil.example", "evil.example:8300", "127.0.0.1.evil.example", "studio.lan.evil.example", ""] {
+            assert!(!host_allowed(Some(h), &extra), "{h}");
+        }
+        assert!(!host_allowed(None, &extra));
+    }
+
+    #[tokio::test]
+    async fn foreign_host_gets_421() {
+        let (app, _) = app();
+        let app = app.layer(axum::middleware::from_fn(host_guard));
+        let req = Request::builder().uri("/health").header("Host", "evil.example").body(Body::empty()).unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::MISDIRECTED_REQUEST);
+        let req = Request::builder().uri("/health").header("Host", "127.0.0.1:8300").body(Body::empty()).unwrap();
+        assert_eq!(app.oneshot(req).await.unwrap().status(), StatusCode::OK);
     }
 
     #[tokio::test]

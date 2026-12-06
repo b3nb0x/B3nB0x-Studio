@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -13,6 +13,8 @@ pub enum McpError {
     Server(String, String),
     #[error("I/O-Fehler: {0}")]
     Io(#[from] std::io::Error),
+    #[error("MCP-Server '{0}' hat stdout geschlossen (EOF) und wurde beendet")]
+    Dead(String),
     #[error("Ungültige Antwort (id mismatch)")]
     IdMismatch,
 }
@@ -62,6 +64,9 @@ fn resolve_command(command: &str) -> String {
 struct McpProcess {
     child: Child,
     stdin: ChildStdin,
+    /// dauerhaft hier: frueher wurde stdout pro Anfrage herausgenommen und bei einer
+    /// Fehlerantwort/EOF nicht zurueckgelegt -> naechster Aufruf panickte
+    stdout: BufReader<ChildStdout>,
 }
 
 pub struct McpClient {
@@ -110,7 +115,7 @@ impl McpClient {
     }
 
     pub fn start(&self, config: &McpServerConfig) -> Result<(), McpError> {
-        let mut guard = self.process.lock().unwrap();
+        let mut guard = self.lock_process();
         if guard.is_some() {
             return Ok(());
         }
@@ -129,8 +134,12 @@ impl McpClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
-        let stdin = child.stdin.take().expect("stdin nicht verfügbar");
-        *guard = Some(McpProcess { child, stdin });
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(McpError::Server(self.name.clone(), "stdin/stdout nicht verfügbar".into()));
+        };
+        *guard = Some(McpProcess { child, stdin, stdout: BufReader::new(stdout) });
         drop(guard);
 
         self.request(
@@ -146,7 +155,7 @@ impl McpClient {
     }
 
     pub fn stop(&self) {
-        let mut guard = self.process.lock().unwrap();
+        let mut guard = self.lock_process();
         if let Some(mut proc) = guard.take() {
             let _ = proc.child.kill();
             let _ = proc.child.wait();
@@ -182,24 +191,31 @@ impl McpClient {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
 
-        let mut guard = self.process.lock().unwrap();
+        let mut guard = self.lock_process();
         let proc = guard
             .as_mut()
             .ok_or_else(|| McpError::NotRunning(self.name.clone()))?;
+        let result = Self::exchange(&self.name, proc, id, &message);
+        if matches!(result, Err(McpError::Io(_)) | Err(McpError::Dead(_))) {
+            // Prozess ist kaputt (EOF/I-O): beenden, damit der naechste Aufruf sauber
+            // "laeuft nicht" meldet statt auf einem halben Zustand zu arbeiten
+            if let Some(mut dead) = guard.take() {
+                let _ = dead.child.kill();
+                let _ = dead.child.wait();
+            }
+        }
+        result
+    }
+
+    fn exchange(name: &str, proc: &mut McpProcess, id: u64, message: &Value) -> Result<Value, McpError> {
         proc.stdin
             .write_all(format!("{message}\n").as_bytes())
             .and_then(|_| proc.stdin.flush())?;
-
-        let stdout = proc.child.stdout.take().expect("stdout nicht verfügbar");
-        let mut reader = BufReader::new(stdout);
         loop {
             let mut line = String::new();
-            let bytes_read = reader.read_line(&mut line)?;
+            let bytes_read = proc.stdout.read_line(&mut line)?;
             if bytes_read == 0 {
-                return Err(McpError::Server(
-                    self.name.clone(),
-                    "MCP-Server hat stdout geschlossen (EOF)".into(),
-                ));
+                return Err(McpError::Dead(name.to_string()));
             }
             if line.trim().is_empty() {
                 continue;
@@ -209,17 +225,21 @@ impl McpClient {
             };
             if value["id"].as_u64() == Some(id) {
                 if let Some(err) = value.get("error") {
-                    return Err(McpError::Server(self.name.clone(), err.to_string()));
+                    return Err(McpError::Server(name.to_string(), err.to_string()));
                 }
-                proc.child.stdout = Some(reader.into_inner());
                 return Ok(value["result"].clone());
             }
         }
     }
 
+    /// Ein Panic in einem anderen Thread darf MCP nicht dauerhaft lahmlegen
+    fn lock_process(&self) -> std::sync::MutexGuard<'_, Option<McpProcess>> {
+        self.process.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn notify(&self, method: &str, params: Value) -> Result<(), McpError> {
         let message = json!({ "jsonrpc": "2.0", "method": method, "params": params });
-        let mut guard = self.process.lock().unwrap();
+        let mut guard = self.lock_process();
         let proc = guard
             .as_mut()
             .ok_or_else(|| McpError::NotRunning(self.name.clone()))?;
@@ -252,7 +272,7 @@ impl McpRegistry {
     pub fn register(&self, name: &str, config: &McpServerConfig) -> Result<(), McpError> {
         let client = Arc::new(McpClient::new(name));
         client.start(config)?;
-        self.servers.lock().unwrap().insert(name.to_string(), client);
+        self.servers.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string(), client);
         self.configs
             .lock()
             .unwrap()
@@ -262,8 +282,8 @@ impl McpRegistry {
 
     /// Stoppt und entfernt einen MCP-Server. Gibt true zurueck, wenn er existierte.
     pub fn unregister(&self, name: &str) -> bool {
-        let client = self.servers.lock().unwrap().remove(name);
-        self.configs.lock().unwrap().remove(name);
+        let client = self.servers.lock().unwrap_or_else(|e| e.into_inner()).remove(name);
+        self.configs.lock().unwrap_or_else(|e| e.into_inner()).remove(name);
         if let Some(client) = client {
             client.stop();
             true
@@ -293,7 +313,7 @@ impl McpRegistry {
 
     pub fn call(&self, server: &str, tool: &str, arguments: Value) -> Result<Value, McpError> {
         let client = {
-            let servers = self.servers.lock().unwrap();
+            let servers = self.servers.lock().unwrap_or_else(|e| e.into_inner());
             servers
                 .get(server)
                 .cloned()
@@ -353,6 +373,60 @@ done
         assert!(registry.unregister("echo"));
         assert!(!registry.unregister("echo"));
         assert!(registry.list_servers().is_empty());
+    }
+
+    fn script(name: &str, body: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("b3nbox-mcp-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path.to_string_lossy().into_owned()
+    }
+
+    /// Audit: eine JSON-RPC-Fehlerantwort liess stdout "verschwinden"; der naechste Aufruf
+    /// panickte mit gehaltenem Mutex, MCP war bis zum Neustart tot.
+    #[test]
+    fn error_response_does_not_break_the_next_call() {
+        let path = script("err-server.sh", r#"#!/bin/sh
+while read -r line; do
+  id=$(echo "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  method=$(echo "$line" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
+  case "$method" in
+    initialize) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}";;
+    tools/list) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[]}}";;
+    tools/call) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-1,\"message\":\"kaputt\"}}";;
+  esac
+done
+"#);
+        let registry = McpRegistry::new();
+        registry.register("err", &McpServerConfig { command: path, args: vec![] }).unwrap();
+        assert!(registry.call("err", "x", json!({})).is_err());
+        assert!(registry.call("err", "x", json!({})).is_err()); // kein Panic
+        assert_eq!(registry.list_tools().len(), 1); // Server antwortet weiter
+        registry.unregister("err");
+    }
+
+    /// EOF: Fehler statt Panic, danach "laeuft nicht" statt vergiftetem Mutex
+    #[test]
+    fn eof_marks_the_server_as_stopped() {
+        let path = script("eof-server.sh", r#"#!/bin/sh
+read -r line
+id=$(echo "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}"
+read -r line
+exit 0
+"#);
+        let registry = McpRegistry::new();
+        registry.register("eof", &McpServerConfig { command: path, args: vec![] }).unwrap();
+        assert!(registry.call("eof", "x", json!({})).is_err());
+        let second = registry.call("eof", "x", json!({}));
+        assert!(second.is_err());
+        registry.unregister("eof");
     }
 
     #[test]

@@ -107,6 +107,17 @@ Standardmäßig ist alles nur lokal erreichbar (sicher). Für Zugriff von deinem
 2. Firewall freigeben: `sudo ufw allow 80/tcp`
 3. nginx-Konfiguration aus dem Repo verwenden (`deploy/nginx-b3nbox.conf`) — sie erlaubt **nur das lokale Netz** (10.x/172.16.x/192.168.x) mit API-Key; alles andere wird blockiert
 4. GUI-Rollout: `sudo /home/b3n/script.sh`
+5. Rufst du Studio über einen **Namen** statt einer IP auf (z. B. `https://b3nbox.lan`), trag den
+   Namen in `[server]` ein: `allowed_hosts = ["b3nbox.lan"]`. Sonst antwortet der Server mit
+   421 (Schutz gegen DNS-Rebinding; IP-Adressen und `localhost` gehen immer).
+
+**Sicherheits-Änderungen (Verhalten):**
+- Fehlt `[auth]` in der Konfiguration, ist die Anmeldung jetzt **an** (vorher aus). Ohne Key
+  startet der Server nicht: `b3nbox-server --generate-key` und den Block eintragen.
+- Eine **fehlerhafte** Konfigurationsdatei bricht den Start ab (vorher: Weiterlaufen mit
+  Standardwerten, also ohne deine Rechte- und Skript-Einstellungen).
+- Der Installer prüft die SHA-256-Prüfsumme des Release-Archivs vor dem Entpacken; die
+  Herkunft lässt sich mit `gh attestation verify <datei> -R b3nb0x/B3nB0x-Studio` prüfen.
 
 ---
 

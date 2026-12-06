@@ -123,6 +123,10 @@ pub struct ServerConfig {
     pub cert_path: Option<String>,
     #[serde(default)]
     pub key_path: Option<String>,
+    /// Zusaetzliche Host-Namen, unter denen die API erreichbar sein darf (Schutz gegen
+    /// DNS-Rebinding). IP-Adressen und localhost sind immer erlaubt.
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
 }
 
 fn default_host() -> String {
