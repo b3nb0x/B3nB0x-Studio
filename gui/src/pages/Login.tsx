@@ -11,6 +11,10 @@ export default function Login({ onLogin }: { onLogin: (me: { name: string; role:
     setError(null);
     try {
       const r = await api.login(key);
+      if (typeof r?.token !== "string" || !r.token) {
+        setError("Ungültige Antwort vom Server, bitte erneut versuchen.");
+        return;
+      }
       setToken(r.token);
       onLogin({ name: r.name, role: r.role });
     } catch (e) {

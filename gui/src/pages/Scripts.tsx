@@ -13,6 +13,7 @@ export default function Scripts({ admin }: { admin: boolean }) {
   const [args, setArgs] = useState("");
   const [interval, setIntervalSec] = useState(60);
   const [result, setResult] = useState<string | null>(null);
+  const [waiting, setWaiting] = useState<string | null>(null);
 
   const load = () => {
     sc.reload();
@@ -25,7 +26,7 @@ export default function Scripts({ admin }: { admin: boolean }) {
       api.registerScript({
         name,
         command,
-        args: args ? args.split(" ") : [],
+        args: args.split(/\s+/).filter(Boolean),
         description: "",
       })
     );
@@ -38,8 +39,12 @@ export default function Scripts({ admin }: { admin: boolean }) {
   };
 
   const run = async (scriptName: string, approval: boolean) => {
+    setWaiting(null);
     const r = await action.run(() => api.runScript(scriptName, approval));
-    if (r) setResult(JSON.stringify(r, null, 2));
+    if (!r) return;
+    // Server verlangt eine Freigabe: deutlich zeigen, nicht nur im eingeklappten Ergebnis
+    if (r.status === "awaiting-approval") setWaiting(scriptName);
+    setResult(JSON.stringify(r, null, 2));
   };
 
   const addSchedule = async (scriptName: string) => {
@@ -68,6 +73,12 @@ export default function Scripts({ admin }: { admin: boolean }) {
       <ErrorText error={sched.error} />
       <ErrorText error={action.error} />
       <Loading loading={sc.loading || sched.loading} />
+      {waiting && (
+        <p role="status" className="warning">
+          „{waiting}“ wurde nicht ausgeführt: Das Skript braucht eine Freigabe. Mit „Mit Freigabe“
+          bestätigen.
+        </p>
+      )}
 
       {admin && (
         <>
@@ -100,8 +111,13 @@ export default function Scripts({ admin }: { admin: boolean }) {
                 {s.command} {s.args?.join(" ")}
               </td>
               <td>
-                <button onClick={() => run(s.name, false)}>Ausführen</button>{" "}
-                <button onClick={() => run(s.name, true)}>Mit Freigabe</button>{" "}
+                {/* Ausfuehren ist serverseitig Admin-Sache (ADMIN_WRITE_PATHS) */}
+                {admin && (
+                  <>
+                    <button onClick={() => run(s.name, false)}>Ausführen</button>{" "}
+                    <button onClick={() => run(s.name, true)}>Mit Freigabe</button>{" "}
+                  </>
+                )}
                 {admin && (
                   <>
                     <label>

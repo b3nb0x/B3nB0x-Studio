@@ -54,7 +54,9 @@ async function req(path: string, init?: RequestInit): Promise<any> {
 /** Benutzerfreundliche Fehlermeldung fuer die Anzeige. */
 export function errorText(e: unknown): string {
   if (e instanceof ApiError) {
-    if (e.status === 403) return "Admin-Rolle erforderlich";
+    // 403 ohne eigene Meldung (Rollen-Sperre, Klartext-Antwort): Admin-Rolle fehlt.
+    // Eigene Meldungen des Servers (Guard, Permissions) unveraendert zeigen.
+    if (e.status === 403) return e.message.startsWith("HTTP ") ? "Admin-Rolle erforderlich" : e.message;
     if (e.status === 429) return "Zu viele Anfragen, bitte kurz warten";
     return e.message;
   }

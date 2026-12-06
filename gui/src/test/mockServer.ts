@@ -1,5 +1,8 @@
 import { vi } from "vitest";
 
+/** Aufrufe ohne passenden Mock; setup.ts laesst den Test daran scheitern. */
+export const unmatched: string[] = [];
+
 export type Call = { url: string; method: string; headers: Record<string, string>; body: unknown };
 type Reply = { status?: number; body?: unknown } | ((c: Call) => { status?: number; body?: unknown });
 
@@ -25,6 +28,7 @@ export function mockServer(routes: Record<string, Reply>) {
     calls.push(call);
     const key = `${method} ${url.split("?")[0]}`;
     const r = routes[key];
+    if (r === undefined) unmatched.push(key);
     const reply = typeof r === "function" ? r(call) : r ?? { status: 404, body: { error: `kein Mock: ${key}` } };
     return new Response(reply.body === undefined ? "" : JSON.stringify(reply.body), {
       status: reply.status ?? 200,

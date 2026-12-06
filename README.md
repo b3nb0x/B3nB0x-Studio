@@ -199,7 +199,7 @@ python -m pytest -q python/tests       # Python-SDK
 cd gui && npm ci && npm test           # Web-GUI (Vitest + Testing Library, jsdom)
 ```
 
-Die GUI-Tests (`gui/src/test/`) prüfen unter anderem: Token nur als Bearer-Header, Abmeldung
+Die GUI-Tests (`gui/src/test/`, 38 Tests) prüfen unter anderem: Token nur als Bearer-Header, Abmeldung
 bei abgelaufener Session, nur das `error`-Feld des Servers wird angezeigt, Pfadsegmente sind
 kodiert, Admin-Bereiche sind für die Rolle `user` ausgeblendet, Server-Namen erscheinen als
 Text (kein HTML), geplante Skripte verlangen immer eine Freigabe. Die CI führt alle drei aus,

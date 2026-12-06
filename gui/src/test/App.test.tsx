@@ -1,6 +1,6 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import App from "../App";
 import { getToken, setToken } from "../api";
 import { mockServer } from "./mockServer";
@@ -18,11 +18,32 @@ describe("App", () => {
     expect(await screen.findByLabelText("API-Key")).toBeInTheDocument();
   });
 
-  it("Server nicht erreichbar: Fehler mit Wiederholen statt Login", async () => {
+  it("403 auf /me fuehrt ebenfalls zum Login", async () => {
+    mockServer({ "GET /v1/auth/me": { status: 403, body: { error: "gesperrt" } } });
+    render(<App />);
+    expect(await screen.findByLabelText("API-Key")).toBeInTheDocument();
+  });
+
+  it("Serverfehler: Fehler mit Wiederholen statt Login", async () => {
     mockServer({ "GET /v1/auth/me": { status: 503 } });
     render(<App />);
     expect(await screen.findByRole("alert")).toHaveTextContent("HTTP 503");
-    expect(screen.getByRole("button", { name: "Erneut versuchen" })).toBeInTheDocument();
+    expect(screen.queryByLabelText("API-Key")).not.toBeInTheDocument();
+  });
+
+  it("Server nicht erreichbar, 'Erneut versuchen' laedt neu", async () => {
+    let erreichbar = false;
+    const fetchMock = vi.fn(async (url: RequestInfo | URL) => {
+      if (!erreichbar) throw new TypeError("Failed to fetch");
+      const status = String(url) === "/v1/auth/me" ? 401 : 404;
+      return new Response(JSON.stringify({ error: "x" }), { status });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<App />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Server nicht erreichbar");
+    erreichbar = true;
+    await userEvent.click(screen.getByRole("button", { name: "Erneut versuchen" }));
+    expect(await screen.findByLabelText("API-Key")).toBeInTheDocument();
   });
 
   it("Rolle user sieht keine Admin-Bereiche", async () => {
@@ -57,16 +78,30 @@ describe("App", () => {
     expect(calls.find((c) => c.url === "/v1/auth/login")?.body).toEqual({ key: "bxk-geheim" });
   });
 
-  it("falscher Key: Meldung, kein Token", async () => {
+  it.each([
+    [401, { error: "invalid" }, "Ungültiger API-Key"],
+    [429, { error: "slow down" }, "Zu viele Versuche"],
+    [200, { name: "b3n", role: "admin" }, "Ungültige Antwort vom Server"], // Token fehlt
+  ])("Login %i: Meldung, kein Token", async (status, body, text) => {
     mockServer({
       "GET /v1/auth/me": { status: 401, body: { error: "nein" } },
-      "POST /v1/auth/login": { status: 401, body: { error: "invalid" } },
+      "POST /v1/auth/login": { status, body },
     });
     render(<App />);
-    await userEvent.type(await screen.findByLabelText("API-Key"), "falsch");
+    await userEvent.type(await screen.findByLabelText("API-Key"), "x");
     await userEvent.click(screen.getByRole("button", { name: "Anmelden" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("Ungültiger API-Key");
+    expect(await screen.findByRole("alert")).toHaveTextContent(text);
     expect(getToken()).toBeNull();
+  });
+
+  it("Login ohne Netz: 'Server nicht erreichbar.'", async () => {
+    mockServer({ "GET /v1/auth/me": { status: 401, body: { error: "nein" } } });
+    render(<App />);
+    const feld = await screen.findByLabelText("API-Key");
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
+    await userEvent.type(feld, "x");
+    await userEvent.click(screen.getByRole("button", { name: "Anmelden" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Server nicht erreichbar.");
   });
 
   it("abgelaufene Session waehrend der Nutzung fuehrt zurueck zum Login", async () => {
@@ -80,6 +115,24 @@ describe("App", () => {
     render(<App />);
     expect(await screen.findByLabelText("API-Key")).toBeInTheDocument();
     await waitFor(() => expect(getToken()).toBeNull());
+  });
+
+  it("spaete /me-Antwort nach dem Abmelden meldet nicht wieder an", async () => {
+    setToken("t");
+    let antworte!: (r: Response) => void;
+    vi.stubGlobal("fetch", vi.fn((url: RequestInfo | URL) => {
+      if (String(url) === "/v1/auth/me") return new Promise<Response>((res) => (antworte = res));
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    }));
+    render(<App />);
+    await screen.findByText("Lade…");
+    act(() => {
+      window.dispatchEvent(new Event("b3nbox-logout")); // z. B. 401 aus einem anderen Request
+    });
+    expect(await screen.findByLabelText("API-Key")).toBeInTheDocument();
+    await act(async () => antworte(new Response(JSON.stringify({ name: "b3n", role: "admin" }), { status: 200 })));
+    expect(screen.getByLabelText("API-Key")).toBeInTheDocument();
+    expect(screen.queryByText(/b3n · admin/)).not.toBeInTheDocument();
   });
 
   it("Abmelden loescht das Token", async () => {

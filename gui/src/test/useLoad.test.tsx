@@ -1,20 +1,18 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { useLoad } from "../useLoad";
 import { ApiError } from "../api";
 
 function deferred<T>() {
   let resolve!: (v: T) => void;
-  let reject!: (e: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
+  const promise = new Promise<T>((res) => {
     resolve = res;
-    reject = rej;
   });
-  return { promise, resolve, reject };
+  return { promise, resolve };
 }
 
-function Probe({ fn, onApi }: { fn: () => Promise<string>; onApi?: (r: () => Promise<void>) => void }) {
-  const { data, error, loading, reload } = useLoad(fn);
+function Probe({ fn, ms, onApi }: { fn: () => Promise<string>; ms?: number; onApi?: (r: () => Promise<void>) => void }) {
+  const { data, error, loading, reload } = useLoad(fn, ms);
   onApi?.(reload);
   return (
     <div>
@@ -46,15 +44,27 @@ describe("useLoad", () => {
     expect(screen.getByTestId("data")).toHaveTextContent("neu");
   });
 
-  it("zeigt den Fehlertext ueber errorText", async () => {
-    render(<Probe fn={() => Promise.reject(new ApiError("x", 403))} />);
+  it("zeigt die Fehlermeldung (403 ohne Text: Admin-Rolle)", async () => {
+    render(<Probe fn={() => Promise.reject(new ApiError("HTTP 403", 403))} />);
     await waitFor(() => expect(screen.getByTestId("error")).toHaveTextContent("Admin-Rolle erforderlich"));
   });
 
-  it("ignoriert Antworten nach dem Unmount", async () => {
-    const d = deferred<string>();
-    const { unmount } = render(<Probe fn={() => d.promise} />);
-    unmount();
-    await act(async () => d.resolve("spaet")); // darf keine React-Warnung/Fehler ausloesen
+  it("laedt periodisch und hoert nach dem Unmount damit auf", async () => {
+    vi.useFakeTimers();
+    try {
+      const fn = vi.fn(async () => "x");
+      const { unmount } = render(<Probe fn={fn} ms={1000} />);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2500);
+      });
+      expect(fn).toHaveBeenCalledTimes(3); // sofort + 2 Intervalle
+      unmount();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000);
+      });
+      expect(fn).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

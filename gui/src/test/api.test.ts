@@ -85,7 +85,8 @@ describe("api", () => {
   });
 
   it("errorText: verstaendliche Texte fuer 403 und 429", () => {
-    expect(errorText(new ApiError("x", 403))).toBe("Admin-Rolle erforderlich");
+    expect(errorText(new ApiError("HTTP 403", 403))).toBe("Admin-Rolle erforderlich");
+    expect(errorText(new ApiError("Guard: Injection erkannt", 403))).toBe("Guard: Injection erkannt");
     expect(errorText(new ApiError("x", 429))).toBe("Zu viele Anfragen, bitte kurz warten");
     expect(errorText(new Error("roh"))).toBe("roh");
     expect(errorText("text")).toBe("text");
